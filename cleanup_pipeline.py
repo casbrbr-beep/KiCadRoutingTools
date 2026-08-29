@@ -319,7 +319,8 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     # micro-void that KiCad's connection_width checker flags float-dust-
     # dependently. After every subtractive pass (the jog set is final), before
     # close_soft_joints (both are additive; neither removes).
-    _jc = chord_short_jogs(results, pcb_data, scope_net_ids)
+    _jc = chord_short_jogs(results, pcb_data, scope_net_ids,
+                           clearance=config.clearance)
     counts['jog_chords_added'] = _jc
     _trace('jog_chord')
     if _jc:

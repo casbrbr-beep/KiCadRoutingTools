@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from kicad_parser import Segment
+from kicad_parser import Pad, Segment
 from pcb_modification import chord_short_jogs
 
 NET = 7
@@ -28,8 +28,9 @@ def _seg(x1, y1, x2, y2, net=NET, w=0.2, layer='F.Cu'):
                    layer=layer, net_id=net)
 
 
-def _pcb(segs):
-    return SimpleNamespace(segments=list(segs))
+def _pcb(segs, pads_by_net=None):
+    return SimpleNamespace(segments=list(segs), vias=[],
+                           pads_by_net=pads_by_net or {}, zones=[])
 
 
 def run():
@@ -63,6 +64,25 @@ def run():
         check("chord on the jog's layer + net", g.layer == 'F.Cu' and g.net_id == NET)
     check("chord lands in the write-list as a cleanup result",
           any(r.get('cleanup') == 'jog_chord' for r in results))
+
+    # ADCFE regression: the two 0.4 mm grid arms are individually legal next
+    # to U8/5, a rounded NC SMD pad. Their hypotenuse would land 0.2152 mm from
+    # the pad after KiCad accounts for the track width, below POWER_HI's 0.25 mm
+    # clearance. A chord is additive and must not manufacture that violation.
+    nc_pad = Pad(component_ref='U8', pad_number='5', global_x=60.475,
+                 global_y=48.905, local_x=0.0, local_y=0.0,
+                 size_x=1.95, size_y=0.6, shape='roundrect',
+                 layers=['F.Cu'], net_id=99,
+                 net_name='unconnected-(U8-NC-Pad5)', drill=0.0,
+                 roundrect_rratio=0.25)
+    diag = _seg(61.8, 49.5, 61.6, 49.7, w=0.4)
+    horizontal = _seg(61.6, 49.7, 61.1, 49.7, w=0.4)
+    pcb = _pcb([diag, horizontal], {99: [nc_pad]})
+    results = [{'net_id': NET, 'new_segments': [diag, horizontal], 'new_vias': []}]
+    check("rounded NC pad rejects the otherwise-grazing power chord",
+          chord_short_jogs(results, pcb, {NET}, clearance=0.25) == 0)
+    check("rounded NC pad leaves no clearance-violating chord on the board",
+          len(pcb.segments) == 2)
 
     # A REAL elbow (long arms at 135 deg) is untouched.
     a = _seg(0, 0, 3, 0)

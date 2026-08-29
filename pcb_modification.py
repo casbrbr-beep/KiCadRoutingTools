@@ -528,7 +528,8 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
     return len(new_conns)
 
 
-def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None) -> int:
+def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
+                     clearance: float = 0.1) -> int:
     """Chord (hypotenuse-fill) same-net short 135-deg jogs so KiCad's
     connection-width checker cannot flag their tangency micro-voids.
 
@@ -542,10 +543,10 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None) -> int:
     >= 0.2 mm wide everywhere by polygon erosion). Rather than detect the
     tangency (the detector would inherit the same float-borderline), chord
     EVERY short jog: one segment across the jog's far endpoints, at the
-    narrower arm's width. The chord triangle of a 135-deg jog with arms
-    <= 1.5 track-widths is a sliver whose interior cannot legally contain
-    foreign copper (no clearance-legal room that close to both arms), so the
-    chord cannot create a clearance violation by construction. Additive only.
+    narrower arm's width. The two grid arms can clear a foreign pad while the
+    chord cuts closer to its corner, so every proposed chord is independently
+    checked against foreign copper and NPTH holes before it is emitted. Additive
+    only when that exact geometry is legal.
 
     Only jogs with at least one THIS-RUN arm are chorded (untouched input
     geometry is the input author's business). Returns the number of chords
@@ -602,10 +603,19 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None) -> int:
                        max(rk(*afar), rk(*bfar)))
                 if key in seg_keys:
                     continue  # the hypotenuse already exists as copper
-                seg_keys.add(key)
                 g = Segment(start_x=afar[0], start_y=afar[1],
                             end_x=bfar[0], end_y=bfar[1],
                             width=w, layer=layer, net_id=net_id)
+                # A chord is a new straight segment, not one of the grid arms
+                # already priced by A*. Validate it against the same foreign
+                # geometry gate used for every other additive connector. In
+                # particular, two legal 135-degree arms can have a hypotenuse
+                # that grazes a rounded NC pad's corner.
+                if not _connector_clear(g.start_x, g.start_y, g.end_x, g.end_y,
+                                        g.width, g.layer, g.net_id, pcb_data,
+                                        clearance):
+                    continue
+                seg_keys.add(key)
                 new_chords.append(g)
 
     if new_chords:
