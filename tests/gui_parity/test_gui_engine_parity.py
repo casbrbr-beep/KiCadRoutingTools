@@ -78,7 +78,11 @@ def _reexec_into_kicad():
 
 
 def run_cli_leg(board, workdir):
-    py = shutil.which('python3') or sys.executable
+    # The GUI leg runs under KiCad's Python; its CLI peer needs the router's
+    # dependency-bearing interpreter.  The explicit override also avoids a
+    # Windows Store python3 alias being mistaken for a usable executable.
+    py = (os.environ.get('KICAD_ROUTER_CLI_PYTHON')
+          or shutil.which('python3') or sys.executable)
     steps = []
     s1 = os.path.join(workdir, 'cli_step1.kicad_pcb')
     steps.append([py, '-X', 'utf8', os.path.join(REPO, 'route.py'), board, s1,
