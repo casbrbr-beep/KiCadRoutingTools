@@ -341,18 +341,21 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None):
             print(f"    {RED}rescue failed{RESET} ({elapsed:.1f}s)")
             continue
 
-        merged = {
-            'net_name': net_name,
-            'net_id': net_id,
-            'new_segments': [s for r in edge_results for s in r['new_segments']],
-            'new_vias': [v for r in edge_results for v in r.get('new_vias', [])],
-            'iterations': sum(r.get('iterations', 0) for r in edge_results),
-            'is_rescue': True,
-        }
-        state.results.append(merged)
+        rescue_segments = [s for r in edge_results for s in r['new_segments']]
+        rescue_vias = [v for r in edge_results for v in r.get('new_vias', [])]
+        rescue_iterations = sum(r.get('iterations', 0) for r in edge_results)
 
         fully = num <= 1
         if kind == 'failed':
+            merged = {
+                'net_name': net_name,
+                'net_id': net_id,
+                'new_segments': rescue_segments,
+                'new_vias': rescue_vias,
+                'iterations': rescue_iterations,
+                'is_rescue': True,
+            }
+            state.results.append(merged)
             if not fully:
                 merged['failed_pads_info'] = _unconnected_pads_info(comp_pads)
             routed_results[net_id] = merged
@@ -361,9 +364,17 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None):
             if net_id not in state.routed_net_ids:
                 state.routed_net_ids.append(net_id)
         else:
-            # Partial multipoint net: patch ITS result's accounting; the
-            # rescue copper ships via `merged` in state.results.
+            # Partial multipoint net: its original result is already the one
+            # route.py retains in the final write-list.  Merge the rescue into
+            # that authoritative object; appending a second result would make
+            # its legal copper look superseded and drop it at write time.
             prev = routed_results[net_id]
+            if not any(result is prev for result in state.results):
+                state.results.append(prev)
+            prev.setdefault('new_segments', []).extend(rescue_segments)
+            prev.setdefault('new_vias', []).extend(rescue_vias)
+            prev['iterations'] = prev.get('iterations', 0) + rescue_iterations
+            prev['is_rescue'] = True
             prev_failed = prev.get('failed_pads_info') or []
             still = ({} if fully else
                      {(p['component_ref'], p['pad_number'])
@@ -375,6 +386,12 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None):
             if reconnected and 'tap_pads_connected' in prev:
                 prev['tap_pads_connected'] = (prev.get('tap_pads_connected', 0)
                                               + reconnected)
+            if 'tap_edges_routed' in prev:
+                prev['tap_edges_routed'] = prev.get('tap_edges_routed', 0) + len(edge_results)
+            if 'tap_edges_failed' in prev:
+                prev['tap_edges_failed'] = (0 if fully else
+                                             max(0, prev.get('tap_edges_failed', 0)
+                                                 - len(edge_results)))
             summary['pads_reconnected'] += reconnected
 
         record_net_event(state, net_id, "rescue_succeeded",

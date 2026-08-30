@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from types import SimpleNamespace
 
 from kicad_parser import BoardInfo
+from pcb_modification import drop_phantom_copper
 from routing_config import GridRouteConfig
 from synth import make_net, make_pad, make_pcb, make_seg
 
@@ -137,6 +138,54 @@ def test_rescue_failed_nets_end_to_end():
     # The below-nominal clearance must reach the ledger for DRC grading.
     assert getattr(pcb.board_info, 'min_clearance_used', None) is not None
     assert pcb.board_info.min_clearance_used < cfg.clearance
+
+
+def test_partial_rescue_keeps_copper_on_authoritative_result():
+    """A partial multipoint rescue must survive route.py's authoritative write-list.
+
+    ``route.py`` keeps only the object named by ``routed_results[net_id]``.
+    The rescue therefore has to extend that already-authoritative result instead
+    of appending a second result object whose copper would be stripped later.
+    """
+    pcb = _board(wall_y=0.32)
+    original_segment_ids = {id(segment) for segment in pcb.segments}
+    original_via_ids = {id(via) for via in pcb.vias}
+    state = _state(pcb, _cfg())
+    previous = {
+        'net_name': 'VICTIM', 'net_id': VICTIM,
+        'new_segments': [], 'new_vias': [], 'iterations': 17,
+        'is_multipoint': True,
+        'tap_pads_connected': 1, 'tap_edges_routed': 1,
+        'tap_edges_failed': 1,
+        'failed_pads_info': [{'component_ref': 'U2', 'pad_number': '1'}],
+    }
+    state.routed_results[VICTIM] = previous
+    state.results.append(previous)
+    state.remaining_net_ids.remove(VICTIM)
+    state.routed_net_ids.append(VICTIM)
+
+    summary = rescue_failed_nets(state, [('VICTIM', VICTIM)])
+
+    assert summary is not None and summary['recovered'] == ['VICTIM']
+    assert state.routed_results[VICTIM] is previous
+    assert state.results == [previous], \
+        "a second rescue result would be discarded as superseded at write time"
+    assert previous['new_segments'] and previous['iterations'] > 17
+    assert previous.get('is_rescue')
+    assert previous['failed_pads_info'] == []
+    assert previous['tap_edges_routed'] == 2
+    assert previous['tap_edges_failed'] == 0
+    authoritative = {id(result) for result in state.routed_results.values()}
+    write_list = [result for result in state.results if id(result) in authoritative]
+    assert write_list == [previous] and write_list[0]['new_segments'], \
+        "the final authoritative filter retains rescued copper"
+    rescued_segment_ids = {id(segment) for segment in previous['new_segments']}
+    rescued_via_ids = {id(via) for via in previous['new_vias']}
+    assert drop_phantom_copper(write_list, pcb,
+                               original_segment_ids=original_segment_ids,
+                               original_via_ids=original_via_ids) == (0, 0)
+    assert rescued_segment_ids <= {id(segment) for segment in pcb.segments}
+    assert rescued_via_ids <= {id(via) for via in pcb.vias}
 
 
 def test_rescue_env_kill_switch():
