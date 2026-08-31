@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from kicad_parser import Pad, Segment
+from kicad_parser import Pad, Segment, Via
 from pcb_modification import chord_short_jogs
 
 NET = 7
@@ -52,6 +52,10 @@ def run():
     results = [{'net_id': NET, 'new_segments': [n_arm, ne_arm], 'new_vias': []}]
     n = chord_short_jogs(results, pcb, {NET})
     check("one chord for the live jog", n == 1)
+    check("all-this-run jog arms were contracted off the board",
+          n_arm not in pcb.segments and ne_arm not in pcb.segments)
+    check("all-this-run jog arms were contracted out of route results",
+          results[0]['new_segments'] == [])
     g = [s for s in pcb.segments if s not in (east, n_arm, ne_arm)]
     check("chord joined the board", len(g) == 1)
     if g:
@@ -64,6 +68,83 @@ def run():
         check("chord on the jog's layer + net", g.layer == 'F.Cu' and g.net_id == NET)
     check("chord lands in the write-list as a cleanup result",
           any(r.get('cleanup') == 'jog_chord' for r in results))
+
+    # The route front's pre-route identity set is the ownership authority.
+    # A current-run segment can no longer appear in a live result after a
+    # routing pass re-homes its result, but it remains safe to contract when
+    # it was not present in the input board. The emitted chord is then the
+    # only write-list copper, so no triangle can survive file output.
+    a = _seg(0, 0, 0.2, 0)
+    b = _seg(0.2, 0, 0.34, -0.14)
+    pcb = _pcb([a, b])
+    results = []
+    check("pre-route ownership contracts current arms absent from results",
+          chord_short_jogs(results, pcb, {NET}, original_segment_ids=set()) == 1 and
+          a not in pcb.segments and b not in pcb.segments and
+          len(pcb.segments) == 1 and
+          results == [{'new_segments': pcb.segments, 'new_vias': [],
+                       'cleanup': 'jog_chord'}])
+
+    # The same geometry from the input board remains additive: source copper
+    # is never silently deleted merely because it happens to form a short jog.
+    a = _seg(0, 0, 0.2, 0)
+    b = _seg(0.2, 0, 0.34, -0.14)
+    pcb = _pcb([a, b])
+    results = []
+    check("pre-route ownership leaves input jog arms additive",
+          chord_short_jogs(results, pcb, {NET},
+                           original_segment_ids={id(a), id(b)}) == 0 and
+          pcb.segments == [a, b] and results == [])
+
+    # Bare-pad target swaps synthesize their writer-owned segments before
+    # route.py snapshots its input identities. They must therefore be called
+    # out explicitly: contract the triangle and remove its old arms from that
+    # separate output channel, leaving the chord as the sole emitted copper.
+    a = _seg(0, 0, 0.2, 0)
+    b = _seg(0.2, 0, 0.34, -0.14)
+    pcb = _pcb([a, b])
+    results = []
+    swap_output = [a, b]
+    check("pre-route generated writer arms contract and leave their channel",
+          chord_short_jogs(results, pcb, {NET},
+                           original_segment_ids={id(a), id(b)},
+                           generated_segment_lists=(swap_output,)) == 1 and
+          a not in pcb.segments and b not in pcb.segments and
+          len(pcb.segments) == 1 and swap_output == [] and
+          results == [{'new_segments': pcb.segments, 'new_vias': [],
+                       'cleanup': 'jog_chord'}])
+
+    # A short 135-degree chain shares its centre arm.  Coordinate ordering
+    # chooses the first corner, consumes that arm once, and leaves the second
+    # corner physically connected through the replacement chord.
+    a = _seg(0, 0, 0.2, 0)
+    b = _seg(0.2, 0, 0.34, -0.14)
+    c = _seg(0.34, -0.14, 0.54, -0.14)
+    pcb = _pcb([a, b, c])
+    results = [{'net_id': NET, 'new_segments': [a, b, c], 'new_vias': []}]
+    check("chain contracts exactly one non-overlapping pair",
+          chord_short_jogs(results, pcb, {NET}) == 1)
+    check("chain keeps only its unconsumed arm plus replacement",
+          len(pcb.segments) == 2 and c in pcb.segments and
+          all(s not in pcb.segments for s in (a, b)))
+    check("chain removal is mirrored into route results",
+          results[0]['new_segments'] == [c])
+
+    # Two independent jogs both contract, in stable board/result order.
+    def disjoint_contractions():
+        a1 = _seg(0, 0, 0.2, 0)
+        b1 = _seg(0.2, 0, 0.34, -0.14)
+        a2 = _seg(2, 0, 2.2, 0)
+        b2 = _seg(2.2, 0, 2.34, -0.14)
+        board = _pcb([a1, b1, a2, b2])
+        res = [{'net_id': NET, 'new_segments': [a1, b1, a2, b2], 'new_vias': []}]
+        count = chord_short_jogs(res, board, {NET})
+        return count, [(s.start_x, s.start_y, s.end_x, s.end_y)
+                       for s in board.segments], res[0]['new_segments']
+    left = disjoint_contractions()
+    right = disjoint_contractions()
+    check("disjoint jogs both contract", left[0] == 2 and len(left[1]) == 2)
+    check("disjoint contractions are deterministic", left[1:] == right[1:])
 
     # ADCFE regression: the two 0.4 mm grid arms are individually legal next
     # to U8/5, a rounded NC SMD pad. Their hypotenuse would land 0.2152 mm from
@@ -104,6 +185,52 @@ def run():
     pcb = _pcb([a, b])
     results = [{'net_id': NET, 'new_segments': [], 'new_vias': []}]
     check("input-only jog untouched", chord_short_jogs(results, pcb, {NET}) == 0)
+
+    # Same-net anchors make the corner topologically meaningful: retain both
+    # live arms and add only the independently-cleared chord.
+    def anchored_jog(pads=None, vias=None, extra=None):
+        a = _seg(0, 0, 0.2, 0)
+        b = _seg(0.2, 0, 0.34, -0.14)
+        board = _pcb([a, b] + (extra or []), pads)
+        board.vias = vias or []
+        res = [{'net_id': NET, 'new_segments': [a, b] + (extra or []),
+                'new_vias': []}]
+        return a, b, board, res
+
+    # The vertex is off-centre but physically inside each anchor's copper.
+    pad = Pad(component_ref='J1', pad_number='1', global_x=0.25, global_y=0.0,
+              local_x=0.0, local_y=0.0, size_x=0.6, size_y=0.6,
+              shape='circle', layers=['F.Cu'], net_id=NET, net_name='live')
+    a, b, pcb, results = anchored_jog({NET: [pad]})
+    check("off-centre same-net pad corner remains additive",
+          chord_short_jogs(results, pcb, {NET}) == 1 and
+          a in pcb.segments and b in pcb.segments and len(pcb.segments) == 3)
+    check("off-centre same-net pad corner remains in route results",
+          results[0]['new_segments'] == [a, b])
+
+    via = Via(x=0.25, y=0.0, size=0.6, drill=0.3,
+              layers=['F.Cu', 'B.Cu'], net_id=NET)
+    a, b, pcb, results = anchored_jog(vias=[via])
+    check("off-centre same-net via corner remains additive",
+          chord_short_jogs(results, pcb, {NET}) == 1 and
+          a in pcb.segments and b in pcb.segments and len(pcb.segments) == 3)
+
+    tee = _seg(0.2, 0, 0.2, -0.2)
+    a, b, pcb, results = anchored_jog(extra=[tee])
+    check("T corner remains additive",
+          chord_short_jogs(results, pcb, {NET}) == 1 and
+          a in pcb.segments and b in pcb.segments and tee in pcb.segments and
+          len(pcb.segments) == 4)
+
+    a = _seg(0, 0, 0.2, 0)
+    b = _seg(0.2, 0, 0.34, -0.14)
+    pcb = _pcb([a, b])
+    results = [{'net_id': NET, 'new_segments': [b], 'new_vias': []}]
+    check("mixed input/live jog remains additive",
+          chord_short_jogs(results, pcb, {NET}) == 1 and
+          a in pcb.segments and b in pcb.segments and len(pcb.segments) == 3)
+    check("mixed input/live jog preserves the live result arm",
+          results[0]['new_segments'] == [b])
 
     # If the hypotenuse already exists as copper, no duplicate is added.
     a = _seg(0, 0, 0.2, 0)

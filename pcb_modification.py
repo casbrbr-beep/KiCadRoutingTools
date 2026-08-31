@@ -489,6 +489,23 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                 continue
             dangles[(s.net_id, s.layer)].append((x, y, s.width))
 
+    # A soft-joint bridge repairs a strict gap between two copper components.
+    # Without this endpoint graph, two close dangles already joined by a longer
+    # exact path receive a chord that closes a literal cycle. Pads and vias are
+    # deliberately absent here: a dangle inside either is filtered by
+    # ``at_anchor`` above, so the remaining candidates can only need same-layer
+    # endpoint connectivity. Keep this graph exact (the writer's literal
+    # segment topology), not cap-overlap tolerant.
+    from geometry_utils import UnionFind
+    components = defaultdict(UnionFind)
+    for s in pcb_data.segments:
+        if scope_net_ids is not None and s.net_id not in scope_net_ids:
+            continue
+        if getattr(s, 'graphic', False):
+            continue
+        components[(s.net_id, s.layer)].union(rk(s.start_x, s.start_y),
+                                               rk(s.end_x, s.end_y))
+
     def clears(nid, x1, y1, x2, y2, layer, w):
         d = min(_seg_foreign_pad_dist(pcb_data, nid, x1, y1, x2, y2, layer),
                 _seg_foreign_seg_dist(pcb_data, nid, x1, y1, x2, y2, layer),
@@ -499,6 +516,7 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
 
     new_conns = []
     for (net_id, layer), ends in dangles.items():
+        component = components[(net_id, layer)]
         used = set()
         for i in range(len(ends)):
             if i in used:
@@ -511,12 +529,15 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                 gap = math.hypot(xi - xj, yi - yj)
                 cap = (wi + wj) / 2.0
                 if SOFT_JOINT_MIN_GAP < gap < cap - 1e-6:
+                    if component.connected(rk(xi, yi), rk(xj, yj)):
+                        continue  # already connected by strict copper: a bridge would be a loop
                     w = min(wi, wj)
                     if not clears(net_id, xi, yi, xj, yj, layer, w):
                         continue
                     new_conns.append(Segment(start_x=xi, start_y=yi, end_x=xj,
                                              end_y=yj, width=w, layer=layer, net_id=net_id))
                     used.add(i); used.add(j)
+                    component.union(rk(xi, yi), rk(xj, yj))
                     break
     if new_conns:
         for c in new_conns:
@@ -529,7 +550,8 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
 
 
 def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
-                     clearance: float = 0.1) -> int:
+                     clearance: float = 0.1, *, original_segment_ids=None,
+                     generated_segment_lists=()) -> int:
     """Chord (hypotenuse-fill) same-net short 135-deg jogs so KiCad's
     connection-width checker cannot flag their tangency micro-voids.
 
@@ -545,12 +567,22 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
     EVERY short jog: one segment across the jog's far endpoints, at the
     narrower arm's width. The two grid arms can clear a foreign pad while the
     chord cuts closer to its corner, so every proposed chord is independently
-    checked against foreign copper and NPTH holes before it is emitted. Additive
-    only when that exact geometry is legal.
+    checked against foreign copper and NPTH holes before it is emitted. When
+    both arms were made in this run and form an unanchored degree-two vertex,
+    replace the pair with that safe chord instead of retaining a redundant
+    copper triangle. Mixed or input-owned jogs stay additive.
 
     Only jogs with at least one THIS-RUN arm are chorded (untouched input
-    geometry is the input author's business). Returns the number of chords
-    added; new segments join the write-list as a 'jog_chord' cleanup result.
+    geometry is the input author's business).  When the caller supplies the
+    pre-route input identity set, it is the authoritative provenance: a
+    current-run segment can have been re-homed out of ``results`` by an earlier
+    routing pass but is still not input copper. ``generated_segment_lists``
+    carries the exceptional pre-route generated writer channels (currently
+    bare-pad target-swap segments): those are not input-file copper despite
+    pre-dating the identity snapshot, and consumed arms are removed from their
+    output channel. Direct callers without an input set retain the historical
+    results-list ownership fallback. Returns the number of chords emitted; new
+    segments join the write-list as a 'jog_chord' cleanup result.
     """
     import math
     from collections import defaultdict
@@ -559,6 +591,11 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
     for r in results:
         for s in r.get('new_segments') or []:
             routed_seg_ids.add(id(s))
+    generated_segment_ids = {id(s) for group in generated_segment_lists for s in group}
+
+    def is_this_run(s):
+        return (id(s) not in original_segment_ids or id(s) in generated_segment_ids
+                if original_segment_ids is not None else id(s) in routed_seg_ids)
 
     def rk(x, y):
         return (round(x, 3), round(y, 3))
@@ -582,8 +619,29 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
         seg_keys.add((s.net_id, s.layer, min(rk(*a), rk(*b)), max(rk(*a), rk(*b))))
 
     new_chords = []
+    consumed_seg_ids = set()
+
+    def is_same_net_anchor(net_id, layer, vertex):
+        """True when removing a degree-two corner would detach an anchor."""
+        from check_drc import point_to_pad_distance
+
+        x, y = vertex
+        for p in pcb_data.pads_by_net.get(net_id, []):
+            # An SMD pad only anchors copper on one of its layers.  Use the
+            # exact pad geometry (rather than its centre) so an offset corner
+            # inside a roundrect/custom pad is never contracted away.
+            layers = getattr(p, 'layers', []) or []
+            on_layer = not layers or layer in layers or any('*' in L for L in layers)
+            if (getattr(p, 'pad_type', '') != 'np_thru_hole' and on_layer and
+                    point_to_pad_distance(x, y, p) <= COINCIDENCE_TOL):
+                return True
+        return any(v.net_id == net_id and
+                   math.hypot(x - v.x, y - v.y) <=
+                   (getattr(v, 'size', 0.0) or 0.0) / 2 + COINCIDENCE_TOL
+                   for v in pcb_data.vias)
+
     COS135 = math.cos(math.radians(135.0))
-    for (net_id, layer, _vk), lst in sorted(
+    for (net_id, layer, vertex), lst in sorted(
             arms.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
         if len(lst) < 2:
             continue
@@ -591,13 +649,15 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
             for j in range(i + 1, len(lst)):
                 (ax, ay, alen, aw, aseg, afar) = lst[i]
                 (bx, by, blen, bw, bseg, bfar) = lst[j]
+                if id(aseg) in consumed_seg_ids or id(bseg) in consumed_seg_ids:
+                    continue  # an earlier canonical contraction owns this arm
                 dot = ax * bx + ay * by
                 if not (COS135 - 0.02 < dot < COS135 + 0.02):
                     continue
                 w = min(aw, bw)
                 if alen > 1.5 * w or blen > 1.5 * w:
                     continue  # a real elbow, not a jog
-                if id(aseg) not in routed_seg_ids and id(bseg) not in routed_seg_ids:
+                if not is_this_run(aseg) and not is_this_run(bseg):
                     continue  # purely pre-existing input jog: leave it
                 key = (net_id, layer, min(rk(*afar), rk(*bfar)),
                        max(rk(*afar), rk(*bfar)))
@@ -617,7 +677,27 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                     continue
                 seg_keys.add(key)
                 new_chords.append(g)
+                # A generated, unanchored two-arm jog has no information that
+                # its independently-cleared chord does not preserve. Contract
+                # it in-place, but leave any input/mixed/branched/anchored
+                # geometry additive and never consume an arm twice in a chain.
+                if (is_this_run(aseg) and is_this_run(bseg) and
+                        len(lst) == 2 and
+                        not is_same_net_anchor(net_id, layer, vertex) and
+                        id(aseg) not in consumed_seg_ids and
+                        id(bseg) not in consumed_seg_ids):
+                    consumed_seg_ids.update((id(aseg), id(bseg)))
 
+    if consumed_seg_ids:
+        for r in results:
+            segs = r.get('new_segments')
+            if segs:
+                r['new_segments'] = [s for s in segs
+                                     if id(s) not in consumed_seg_ids]
+        for group in generated_segment_lists:
+            group[:] = [s for s in group if id(s) not in consumed_seg_ids]
+        pcb_data.segments = [s for s in pcb_data.segments
+                             if id(s) not in consumed_seg_ids]
     if new_chords:
         pcb_data.segments.extend(new_chords)
         results.append({'new_segments': new_chords, 'new_vias': [],

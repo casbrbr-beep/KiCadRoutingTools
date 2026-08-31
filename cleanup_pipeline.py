@@ -77,6 +77,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                            freeze_hook: Optional[Callable[[], None]] = None,
                            original_segment_ids=None,
                            original_via_ids=None,
+                           generated_segment_lists=(),
                            keep_input_copper: bool = False,
                            ) -> CleanupOutcome:
     """Run the post-route cleanup passes in their one canonical order.
@@ -320,7 +321,9 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     # dependently. After every subtractive pass (the jog set is final), before
     # close_soft_joints (both are additive; neither removes).
     _jc = chord_short_jogs(results, pcb_data, scope_net_ids,
-                           clearance=config.clearance)
+                           clearance=config.clearance,
+                           original_segment_ids=original_segment_ids,
+                           generated_segment_lists=generated_segment_lists)
     counts['jog_chords_added'] = _jc
     _trace('jog_chord')
     if _jc:

@@ -120,6 +120,33 @@ def run():
     n2 = close_soft_joints([], pcb, None, _cfg())
     check("close_soft_joints is idempotent", n2 == 0, f"added {n2}")
 
+    # Two independent soft joints remain repairable in one pass: the component
+    # guard rejects only a bridge whose endpoints already have a strict path.
+    segs = [Segment(start_x=0.0, start_y=0.0, end_x=1.0, end_y=0.0, width=0.1, layer='F.Cu', net_id=1),
+            Segment(start_x=1.05, start_y=0.05, end_x=2.0, end_y=0.05, width=0.1, layer='F.Cu', net_id=1),
+            Segment(start_x=4.0, start_y=0.0, end_x=5.0, end_y=0.0, width=0.1, layer='F.Cu', net_id=1),
+            Segment(start_x=5.05, start_y=0.05, end_x=6.0, end_y=0.05, width=0.1, layer='F.Cu', net_id=1)]
+    pcb = PCBData(footprints={}, nets={1: Net(1, '/A')}, segments=segs, vias=[],
+                  board_info=BoardInfo(layers={}, copper_layers=['F.Cu', 'B.Cu']),
+                  pads_by_net={})
+    results = []
+    n = close_soft_joints(results, pcb, None, _cfg())
+    check("close_soft_joints preserves two disjoint repairs",
+          n == 2 and len(results) == 1 and len(results[0]['new_segments']) == 2)
+
+    # The U already has an exact endpoint path between its close dangles.
+    # Bridging them would complete a literal copper cycle, so leave it alone.
+    u = [Segment(start_x=0.0, start_y=0.0, end_x=0.0, end_y=1.0, width=0.3, layer='F.Cu', net_id=1),
+         Segment(start_x=0.0, start_y=1.0, end_x=0.2, end_y=1.0, width=0.3, layer='F.Cu', net_id=1),
+         Segment(start_x=0.2, start_y=1.0, end_x=0.2, end_y=0.0, width=0.3, layer='F.Cu', net_id=1)]
+    pcb = PCBData(footprints={}, nets={1: Net(1, '/A')}, segments=u, vias=[],
+                  board_info=BoardInfo(layers={}, copper_layers=['F.Cu', 'B.Cu']),
+                  pads_by_net={})
+    results = []
+    n = close_soft_joints(results, pcb, None, _cfg())
+    check("close_soft_joints does not close a strict U-path cycle",
+          n == 0 and pcb.segments == u and results == [])
+
     print()
     if fails:
         print(f"FAIL: {len(fails)} check(s): {fails}")

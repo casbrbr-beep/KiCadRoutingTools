@@ -1216,6 +1216,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         original_segment_ids=original_segment_ids,
         original_via_ids=({id(v) for lst in _orig_via_by_net.values() for v in lst}
                           | {id(v) for v in all_swap_vias}),
+        generated_segment_lists=(all_swap_segments,),
         keep_input_copper=keep_input_copper)
     dead_end_input_segments = _cleanup.input_strip_segments
 
