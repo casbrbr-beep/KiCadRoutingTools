@@ -571,9 +571,9 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
     checked against foreign copper and NPTH holes before it is emitted. When
     both arms were made in this run and form a degree-two vertex, replace the
     pair with that safe chord.  At a same-net pad/via anchor, retain the
-    widest arm (then a canonical tie-break) so the anchor remains connected
-    without retaining a redundant copper triangle. Mixed or input-owned jogs
-    stay additive.
+    widest arm, then prefer a non-anchor far end and a canonical tie-break, so
+    the anchor remains connected without retaining a redundant copper triangle.
+    Mixed or input-owned jogs stay additive.
 
     Only jogs with at least one THIS-RUN arm are chorded (untouched input
     geometry is the input author's business).  When the caller supplies the
@@ -682,6 +682,25 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                    (getattr(v, 'size', 0.0) or 0.0) / 2 + COINCIDENCE_TOL
                    for v in pcb_data.vias)
 
+    def anchored_arm_to_consume(net_id, layer, aseg, afar, aw, bseg, bfar, bw):
+        """Pick the arm removed after replacing an anchored jog with its chord.
+
+        Preserve a width transition first.  Equal-width arms prefer the one
+        whose far end is not already a same-net anchor: the chord then carries
+        the other anchor serially instead of making it a three-way vertex.
+        Coordinates only settle a genuine tie.
+        """
+        if aw > bw:
+            return bseg
+        if bw > aw:
+            return aseg
+        a_far_anchor = is_same_net_anchor(net_id, layer, afar)
+        b_far_anchor = is_same_net_anchor(net_id, layer, bfar)
+        if a_far_anchor != b_far_anchor:
+            return aseg if a_far_anchor else bseg
+        return (bseg if arm_order_key(aseg, afar) <= arm_order_key(bseg, bfar)
+                else aseg)
+
     COS135 = math.cos(math.radians(135.0))
     for (net_id, layer, vertex), lst in sorted(
             arms.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
@@ -724,10 +743,10 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                 # A generated two-arm jog has no information that its
                 # independently-cleared chord does not preserve.  Contract it
                 # in-place.  At a same-net pad/via anchor, retain its widest
-                # arm (then a canonical tie-break) so the anchor stays
-                # connected, but never retain both arms as a redundant
-                # triangle. Leave input/mixed/branched geometry additive and
-                # never consume an arm twice in a chain.
+                # arm, then prefer a non-anchor far end, so anchors stay on a
+                # chain rather than a branch. Never retain both arms as a
+                # redundant triangle. Leave input/mixed/branched geometry
+                # additive and never consume an arm twice in a chain.
                 can_contract = (a_this_run and b_this_run and len(lst) == 2 and
                                 id(aseg) not in consumed_seg_ids and
                                 id(bseg) not in consumed_seg_ids)
@@ -756,11 +775,8 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                         f"chord={afar[0]:.3f},{afar[1]:.3f}->{bfar[0]:.3f},{bfar[1]:.3f}")
                 if can_contract:
                     if anchored:
-                        if aw > bw or (aw == bw and
-                                       arm_order_key(aseg, afar) <= arm_order_key(bseg, bfar)):
-                            consumed_seg_ids.add(id(bseg))
-                        else:
-                            consumed_seg_ids.add(id(aseg))
+                        consumed_seg_ids.add(id(anchored_arm_to_consume(
+                            net_id, layer, aseg, afar, aw, bseg, bfar, bw)))
                     else:
                         consumed_seg_ids.update((id(aseg), id(bseg)))
 

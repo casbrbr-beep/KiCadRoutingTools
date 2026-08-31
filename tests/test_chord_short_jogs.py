@@ -225,6 +225,18 @@ def run():
           chord_short_jogs(results, pcb, {NET}) == 1 and
           b in pcb.segments and a not in pcb.segments and len(pcb.segments) == 2)
 
+    # At equal width, leave a far via on the chord and retain the other arm.
+    # This serializes both anchors instead of moving the far via into a branch.
+    a = _seg(0, 0, 0.2, 0)
+    b = _seg(0.2, 0, 0.34, -0.14)
+    pcb = _pcb([a, b], {NET: [pad]})
+    pcb.vias = [Via(x=0.34, y=-0.14, size=0.6, drill=0.3,
+                    layers=['F.Cu', 'B.Cu'], net_id=NET)]
+    results = [{'net_id': NET, 'new_segments': [a, b], 'new_vias': []}]
+    check("anchored tie keeps the non-anchor far-end arm",
+          chord_short_jogs(results, pcb, {NET}) == 1 and
+          a in pcb.segments and b not in pcb.segments and len(pcb.segments) == 2)
+
     # A through-track touches the vertex without ending there, so ``len(lst)``
     # remains two. It is nevertheless a third physical branch and must not be
     # contracted through.
