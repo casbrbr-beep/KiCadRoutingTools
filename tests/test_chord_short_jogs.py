@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from kicad_parser import Pad, Segment, Via
+from kicad_parser import Pad, Segment, Via, Zone
 from pcb_modification import chord_short_jogs
 
 NET = 7
@@ -28,9 +28,9 @@ def _seg(x1, y1, x2, y2, net=NET, w=0.2, layer='F.Cu'):
                    layer=layer, net_id=net)
 
 
-def _pcb(segs, pads_by_net=None):
+def _pcb(segs, pads_by_net=None, zones=None):
     return SimpleNamespace(segments=list(segs), vias=[],
-                           pads_by_net=pads_by_net or {}, zones=[])
+                           pads_by_net=pads_by_net or {}, zones=zones or [])
 
 
 def run():
@@ -202,16 +202,50 @@ def run():
               local_x=0.0, local_y=0.0, size_x=0.6, size_y=0.6,
               shape='circle', layers=['F.Cu'], net_id=NET, net_name='live')
     a, b, pcb, results = anchored_jog({NET: [pad]})
-    check("off-centre same-net pad corner remains additive",
+    check("off-centre same-net pad corner retains one arm, not a triangle",
           chord_short_jogs(results, pcb, {NET}) == 1 and
-          a in pcb.segments and b in pcb.segments and len(pcb.segments) == 3)
-    check("off-centre same-net pad corner remains in route results",
-          results[0]['new_segments'] == [a, b])
+          (a in pcb.segments) != (b in pcb.segments) and len(pcb.segments) == 2)
+    check("off-centre same-net pad corner keeps one route-result arm",
+          len(results[0]['new_segments']) == 1 and results[0]['new_segments'][0] in (a, b))
 
     via = Via(x=0.25, y=0.0, size=0.6, drill=0.3,
               layers=['F.Cu', 'B.Cu'], net_id=NET)
     a, b, pcb, results = anchored_jog(vias=[via])
-    check("off-centre same-net via corner remains additive",
+    check("off-centre same-net via corner retains one arm, not a triangle",
+          chord_short_jogs(results, pcb, {NET}) == 1 and
+          (a in pcb.segments) != (b in pcb.segments) and len(pcb.segments) == 2)
+
+    # Keep the widest arm at an anchored width transition. The chord uses the
+    # narrower width, so dropping the wider arm would invent a new bottleneck.
+    a = _seg(0, 0, 0.2, 0, w=0.2)
+    b = _seg(0.2, 0, 0.34, -0.14, w=0.3)
+    pcb = _pcb([a, b], {NET: [pad]})
+    results = [{'net_id': NET, 'new_segments': [a, b], 'new_vias': []}]
+    check("anchored width transition keeps the wider arm",
+          chord_short_jogs(results, pcb, {NET}) == 1 and
+          b in pcb.segments and a not in pcb.segments and len(pcb.segments) == 2)
+
+    # A through-track touches the vertex without ending there, so ``len(lst)``
+    # remains two. It is nevertheless a third physical branch and must not be
+    # contracted through.
+    a = _seg(0, 0, 0.2, 0)
+    b = _seg(0.2, 0, 0.34, -0.14)
+    through = _seg(0.2, -0.3, 0.2, 0.3)
+    pcb = _pcb([a, b, through])
+    results = [{'net_id': NET, 'new_segments': [a, b, through], 'new_vias': []}]
+    check("through-copper corner remains additive",
+          chord_short_jogs(results, pcb, {NET}) == 1 and
+          a in pcb.segments and b in pcb.segments and through in pcb.segments and
+          len(pcb.segments) == 4)
+
+    # Filled same-net copper under the vertex is likewise a physical branch.
+    a = _seg(0, 0, 0.2, 0)
+    b = _seg(0.2, 0, 0.34, -0.14)
+    zone = Zone(net_id=NET, net_name='live', layer='F.Cu',
+                polygon=[(0.1, -0.1), (0.3, -0.1), (0.3, 0.1), (0.1, 0.1)])
+    pcb = _pcb([a, b], zones=[zone])
+    results = [{'net_id': NET, 'new_segments': [a, b], 'new_vias': []}]
+    check("same-net zone corner remains additive",
           chord_short_jogs(results, pcb, {NET}) == 1 and
           a in pcb.segments and b in pcb.segments and len(pcb.segments) == 3)
 

@@ -569,9 +569,11 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
     narrower arm's width. The two grid arms can clear a foreign pad while the
     chord cuts closer to its corner, so every proposed chord is independently
     checked against foreign copper and NPTH holes before it is emitted. When
-    both arms were made in this run and form an unanchored degree-two vertex,
-    replace the pair with that safe chord instead of retaining a redundant
-    copper triangle. Mixed or input-owned jogs stay additive.
+    both arms were made in this run and form a degree-two vertex, replace the
+    pair with that safe chord.  At a same-net pad/via anchor, retain the
+    widest arm (then a canonical tie-break) so the anchor remains connected
+    without retaining a redundant copper triangle. Mixed or input-owned jogs
+    stay additive.
 
     Only jogs with at least one THIS-RUN arm are chorded (untouched input
     geometry is the input author's business).  When the caller supplies the
@@ -600,6 +602,45 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
 
     def rk(x, y):
         return (round(x, 3), round(y, 3))
+
+    def arm_order_key(s, far):
+        """Stable tie-break for the one arm retained at an anchored jog corner."""
+        a, b = rk(s.start_x, s.start_y), rk(s.end_x, s.end_y)
+        return (rk(*far), min(a, b), max(a, b), round(s.width, 6))
+
+    def has_same_net_through_conductor(net_id, layer, vertex, arm_ids):
+        """Whether an uncounted same-net crossing or zone makes ``vertex`` a branch.
+
+        ``arms`` below accounts only for segment endpoints.  A same-net
+        centerline passing through the vertex, or a same-net fill under it, is
+        also a live conductor.  Keep both jog arms in that case: replacing one
+        could sever the third branch even though the endpoint degree says two.
+        A nearby round cap is not a through-branch: it is ordinary short-jog
+        progression and must remain eligible for contraction.
+        """
+        from geometry_utils import point_to_segment_distance
+
+        x, y = vertex
+        for s in pcb_data.segments:
+            if id(s) in arm_ids or s.net_id != net_id or s.layer != layer:
+                continue
+            dx, dy = s.end_x - s.start_x, s.end_y - s.start_y
+            length = math.hypot(dx, dy)
+            if length <= 2 * COINCIDENCE_TOL:
+                continue
+            t = ((x - s.start_x) * dx + (y - s.start_y) * dy) / (length * length)
+            endpoint_margin = COINCIDENCE_TOL / length
+            if not (endpoint_margin < t < 1 - endpoint_margin):
+                continue
+            if (point_to_segment_distance(x, y, s.start_x, s.start_y,
+                                         s.end_x, s.end_y) <= COINCIDENCE_TOL):
+                return True
+        zones = getattr(pcb_data, 'zones', []) or []
+        if zones:
+            from check_connected import point_in_polygon
+            return any(z.net_id == net_id and z.layer == layer and
+                       point_in_polygon(x, y, z.polygon) for z in zones)
+        return False
 
     # arms[(net, layer, vertex)] = [(ux, uy, length, width, seg, far_end)]
     arms = defaultdict(list)
@@ -680,13 +721,20 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                     continue
                 seg_keys.add(key)
                 new_chords.append(g)
-                # A generated, unanchored two-arm jog has no information that
-                # its independently-cleared chord does not preserve. Contract
-                # it in-place, but leave any input/mixed/branched/anchored
-                # geometry additive and never consume an arm twice in a chain.
+                # A generated two-arm jog has no information that its
+                # independently-cleared chord does not preserve.  Contract it
+                # in-place.  At a same-net pad/via anchor, retain its widest
+                # arm (then a canonical tie-break) so the anchor stays
+                # connected, but never retain both arms as a redundant
+                # triangle. Leave input/mixed/branched geometry additive and
+                # never consume an arm twice in a chain.
                 can_contract = (a_this_run and b_this_run and len(lst) == 2 and
                                 id(aseg) not in consumed_seg_ids and
                                 id(bseg) not in consumed_seg_ids)
+                branched = (has_same_net_through_conductor(
+                    net_id, layer, vertex, {id(aseg), id(bseg)})
+                    if can_contract else False)
+                can_contract = can_contract and not branched
                 anchored = is_same_net_anchor(net_id, layer, vertex) if can_contract else None
                 if _JOG_TRACE:
                     def ownership(s):
@@ -702,11 +750,19 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                         f"vertex={vertex[0]:.3f},{vertex[1]:.3f} "
                         f"arms={ownership(aseg)},{ownership(bseg)} "
                         f"degree={len(lst)} "
+                        f"through={'yes' if branched else 'no'} "
                         f"anchored={'yes' if anchored else 'no' if anchored is not None else 'n/a'} "
-                        f"action={'contract' if can_contract and not anchored else 'additive'} "
+                        f"action={'anchor-contract' if can_contract and anchored else 'contract' if can_contract else 'additive'} "
                         f"chord={afar[0]:.3f},{afar[1]:.3f}->{bfar[0]:.3f},{bfar[1]:.3f}")
-                if can_contract and not anchored:
-                    consumed_seg_ids.update((id(aseg), id(bseg)))
+                if can_contract:
+                    if anchored:
+                        if aw > bw or (aw == bw and
+                                       arm_order_key(aseg, afar) <= arm_order_key(bseg, bfar)):
+                            consumed_seg_ids.add(id(bseg))
+                        else:
+                            consumed_seg_ids.add(id(aseg))
+                    else:
+                        consumed_seg_ids.update((id(aseg), id(bseg)))
 
     if consumed_seg_ids:
         for r in results:
