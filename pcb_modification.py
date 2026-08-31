@@ -16,6 +16,7 @@ from routing_utils import pos_key, POSITION_DECIMALS, into_pad_frame_point
 # Read once at import: both are checked inside per-segment cleanup loops (hot).
 _COLLAPSE_DEBUG = os.environ.get('KICAD_COLLAPSE_DEBUG')
 _PRUNE_CONN_VERIFY = os.environ.get('PRUNE_CONN_VERIFY')
+_JOG_TRACE = os.environ.get('KICAD_JOG_TRACE')
 
 
 def _point_anchored(x: float, y: float, layer: str, via_pts, pad_pts,
@@ -657,7 +658,9 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                 w = min(aw, bw)
                 if alen > 1.5 * w or blen > 1.5 * w:
                     continue  # a real elbow, not a jog
-                if not is_this_run(aseg) and not is_this_run(bseg):
+                a_this_run = is_this_run(aseg)
+                b_this_run = is_this_run(bseg)
+                if not a_this_run and not b_this_run:
                     continue  # purely pre-existing input jog: leave it
                 key = (net_id, layer, min(rk(*afar), rk(*bfar)),
                        max(rk(*afar), rk(*bfar)))
@@ -681,11 +684,28 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                 # its independently-cleared chord does not preserve. Contract
                 # it in-place, but leave any input/mixed/branched/anchored
                 # geometry additive and never consume an arm twice in a chain.
-                if (is_this_run(aseg) and is_this_run(bseg) and
-                        len(lst) == 2 and
-                        not is_same_net_anchor(net_id, layer, vertex) and
-                        id(aseg) not in consumed_seg_ids and
-                        id(bseg) not in consumed_seg_ids):
+                can_contract = (a_this_run and b_this_run and len(lst) == 2 and
+                                id(aseg) not in consumed_seg_ids and
+                                id(bseg) not in consumed_seg_ids)
+                anchored = is_same_net_anchor(net_id, layer, vertex) if can_contract else None
+                if _JOG_TRACE:
+                    def ownership(s):
+                        input_owner = (original_segment_ids is not None and
+                                       id(s) in original_segment_ids)
+                        return (f"{'input' if input_owner else 'new'}"
+                                f"/{'result' if id(s) in routed_seg_ids else 'off-result'}"
+                                f"/{'generated' if id(s) in generated_segment_ids else 'ordinary'}")
+
+                    print(
+                        "[JOG_TRACE] "
+                        f"net={net_id} layer={layer} "
+                        f"vertex={vertex[0]:.3f},{vertex[1]:.3f} "
+                        f"arms={ownership(aseg)},{ownership(bseg)} "
+                        f"degree={len(lst)} "
+                        f"anchored={'yes' if anchored else 'no' if anchored is not None else 'n/a'} "
+                        f"action={'contract' if can_contract and not anchored else 'additive'} "
+                        f"chord={afar[0]:.3f},{afar[1]:.3f}->{bfar[0]:.3f},{bfar[1]:.3f}")
+                if can_contract and not anchored:
                     consumed_seg_ids.update((id(aseg), id(bseg)))
 
     if consumed_seg_ids:
