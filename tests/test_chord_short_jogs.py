@@ -237,6 +237,33 @@ def run():
           chord_short_jogs(results, pcb, {NET}) == 1 and
           a in pcb.segments and b not in pcb.segments and len(pcb.segments) == 2)
 
+    # Two individually short jogs can meet at an internal node.  Rewriting the
+    # anchored one would add a chord at Q, where B-Q and Q-P already meet; the
+    # later ordinary rewrite then preserves that new degree-three branch.  The
+    # anchored candidate must therefore be skipped in full, while the unrelated
+    # ordinary jog still contracts.  This is the exact shape seen on Board B.
+    b_q = _seg(0.0, 0.0, 0.2, -0.2, w=0.25)
+    b_c = _seg(0.0, 0.0, 0.0, 0.3, w=0.25)
+    q_p = _seg(0.2, -0.2, 0.2, -0.3, w=0.25)
+    p_r = _seg(0.2, -0.3, 0.4, -0.5, w=0.25)
+    b_pad = Pad(component_ref='J2', pad_number='1', global_x=0.0, global_y=0.0,
+                local_x=0.0, local_y=0.0, size_x=0.4, size_y=0.4,
+                shape='circle', layers=['F.Cu'], net_id=NET, net_name='live')
+    pcb = _pcb([b_q, b_c, q_p, p_r], {NET: [b_pad]})
+    pcb.vias = [Via(x=0.0, y=0.3, size=0.6, drill=0.3,
+                    layers=['F.Cu', 'B.Cu'], net_id=NET)]
+    results = [{'net_id': NET, 'new_segments': [b_q, b_c, q_p, p_r],
+                'new_vias': []}]
+    check("anchored rewrite skips an internal retained far end",
+          chord_short_jogs(results, pcb, {NET}) == 1 and
+          b_q in pcb.segments and b_c in pcb.segments and
+          q_p not in pcb.segments and p_r not in pcb.segments and
+          len(pcb.segments) == 3)
+    q_degree = sum((round(s.start_x, 3), round(s.start_y, 3)) == (0.2, -0.2)
+                   or (round(s.end_x, 3), round(s.end_y, 3)) == (0.2, -0.2)
+                   for s in pcb.segments)
+    check("adjacent cleanup keeps the shared node serial", q_degree == 2)
+
     # A through-track touches the vertex without ending there, so ``len(lst)``
     # remains two. It is nevertheless a third physical branch and must not be
     # contracted through.

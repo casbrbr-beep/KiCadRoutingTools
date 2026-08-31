@@ -573,6 +573,8 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
     pair with that safe chord.  At a same-net pad/via anchor, retain the
     widest arm, then prefer a non-anchor far end and a canonical tie-break, so
     the anchor remains connected without retaining a redundant copper triangle.
+    If neither retained-arm choice leaves the resulting literal route topology
+    serial, leave that native jog untouched rather than manufacture a branch.
     Mixed or input-owned jogs stay additive.
 
     Only jogs with at least one THIS-RUN arm are chorded (untouched input
@@ -608,7 +610,8 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
         a, b = rk(s.start_x, s.start_y), rk(s.end_x, s.end_y)
         return (rk(*far), min(a, b), max(a, b), round(s.width, 6))
 
-    def has_same_net_through_conductor(net_id, layer, vertex, arm_ids):
+    def has_same_net_through_conductor(net_id, layer, vertex, arm_ids,
+                                       extra_segments=()):
         """Whether an uncounted same-net crossing or zone makes ``vertex`` a branch.
 
         ``arms`` below accounts only for segment endpoints.  A same-net
@@ -621,7 +624,8 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
         from geometry_utils import point_to_segment_distance
 
         x, y = vertex
-        for s in pcb_data.segments:
+        from itertools import chain
+        for s in chain(pcb_data.segments, extra_segments):
             if id(s) in arm_ids or s.net_id != net_id or s.layer != layer:
                 continue
             dx, dy = s.end_x - s.start_x, s.end_y - s.start_y
@@ -660,6 +664,22 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
         arms[(s.net_id, s.layer, rk(*b))].append((-ux, -uy, length, s.width, s, a))
         seg_keys.add((s.net_id, s.layer, min(rk(*a), rk(*b)), max(rk(*a), rk(*b))))
 
+    # Mirror the source capture graph used by the cohort verifier: track ends
+    # are literal edges, a via supplies one vertical edge on each spanned layer,
+    # and pads are terminals rather than graph edges.  A planned anchored chord
+    # may add one edge at its retained far end, so schedule it only when that
+    # projected literal node remains serial.  This is intentionally local to
+    # this cleanup pass; it prevents adjacent valid rewrites from making a new
+    # branch while preserving all other routing topology.
+    projected_degree = defaultdict(int)
+    for node, node_arms in arms.items():
+        projected_degree[node] = len(node_arms)
+    for v in pcb_data.vias:
+        if scope_net_ids is not None and v.net_id not in scope_net_ids:
+            continue
+        for via_layer in (getattr(v, 'layers', []) or []):
+            projected_degree[(v.net_id, via_layer, rk(v.x, v.y))] += 1
+
     new_chords = []
     consumed_seg_ids = set()
 
@@ -682,6 +702,28 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                    (getattr(v, 'size', 0.0) or 0.0) / 2 + COINCIDENCE_TOL
                    for v in pcb_data.vias)
 
+    def projected_rewrite_delta(net_id, layer, aseg, afar, bseg, bfar,
+                                consumed):
+        """Literal-degree change from replacing jog arm(s) with their chord."""
+        delta = defaultdict(int)
+        delta[(net_id, layer, rk(*afar))] += 1
+        delta[(net_id, layer, rk(*bfar))] += 1
+        for s in consumed:
+            delta[(net_id, s.layer, rk(s.start_x, s.start_y))] -= 1
+            delta[(net_id, s.layer, rk(s.end_x, s.end_y))] -= 1
+        return delta
+
+    def projected_rewrite_is_serial(net_id, layer, aseg, afar, bseg, bfar,
+                                    delta):
+        """Whether a planned anchored rewrite preserves a serial route graph."""
+        if any(projected_degree[node] + change > 2
+               for node, change in delta.items()):
+            return False
+        arm_ids = {id(aseg), id(bseg)}
+        return not any(has_same_net_through_conductor(
+            net_id, layer, point, arm_ids, new_chords)
+            for point in (afar, bfar))
+
     def anchored_arm_to_consume(net_id, layer, aseg, afar, aw, bseg, bfar, bw):
         """Pick the arm removed after replacing an anchored jog with its chord.
 
@@ -691,15 +733,21 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
         Coordinates only settle a genuine tie.
         """
         if aw > bw:
-            return bseg
-        if bw > aw:
-            return aseg
-        a_far_anchor = is_same_net_anchor(net_id, layer, afar)
-        b_far_anchor = is_same_net_anchor(net_id, layer, bfar)
-        if a_far_anchor != b_far_anchor:
-            return aseg if a_far_anchor else bseg
-        return (bseg if arm_order_key(aseg, afar) <= arm_order_key(bseg, bfar)
-                else aseg)
+            choices = [(bseg, aseg, afar)]
+        elif bw > aw:
+            choices = [(aseg, bseg, bfar)]
+        else:
+            choices = [(bseg, aseg, afar), (aseg, bseg, bfar)]
+            choices.sort(key=lambda choice: (
+                is_same_net_anchor(net_id, layer, choice[2]),
+                arm_order_key(choice[1], choice[2])))
+        for consume, _retain, retained_far in choices:
+            delta = projected_rewrite_delta(
+                net_id, layer, aseg, afar, bseg, bfar, (consume,))
+            if projected_rewrite_is_serial(
+                    net_id, layer, aseg, afar, bseg, bfar, delta):
+                return consume, delta
+        return None, None
 
     COS135 = math.cos(math.radians(135.0))
     for (net_id, layer, vertex), lst in sorted(
@@ -726,6 +774,34 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                        max(rk(*afar), rk(*bfar)))
                 if key in seg_keys:
                     continue  # the hypotenuse already exists as copper
+                can_contract = (a_this_run and b_this_run and len(lst) == 2 and
+                                id(aseg) not in consumed_seg_ids and
+                                id(bseg) not in consumed_seg_ids)
+                branched = (has_same_net_through_conductor(
+                    net_id, layer, vertex, {id(aseg), id(bseg)}, new_chords)
+                    if can_contract else False)
+                can_contract = can_contract and not branched
+                anchored = is_same_net_anchor(net_id, layer, vertex) if can_contract else None
+                anchor_consumed = None
+                contraction_delta = None
+                if can_contract:
+                    if anchored:
+                        anchor_consumed, contraction_delta = anchored_arm_to_consume(
+                            net_id, layer, aseg, afar, aw, bseg, bfar, bw)
+                        if anchor_consumed is None:
+                            if _JOG_TRACE:
+                                print(
+                                    "[JOG_TRACE] "
+                                    f"net={net_id} layer={layer} "
+                                    f"vertex={vertex[0]:.3f},{vertex[1]:.3f} "
+                                    "action=anchor-skip-nonserial "
+                                    f"chord={afar[0]:.3f},{afar[1]:.3f}->"
+                                    f"{bfar[0]:.3f},{bfar[1]:.3f}")
+                            continue
+                    else:
+                        contraction_delta = projected_rewrite_delta(
+                            net_id, layer, aseg, afar, bseg, bfar,
+                            (aseg, bseg))
                 g = Segment(start_x=afar[0], start_y=afar[1],
                             end_x=bfar[0], end_y=bfar[1],
                             width=w, layer=layer, net_id=net_id)
@@ -747,14 +823,6 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                 # chain rather than a branch. Never retain both arms as a
                 # redundant triangle. Leave input/mixed/branched geometry
                 # additive and never consume an arm twice in a chain.
-                can_contract = (a_this_run and b_this_run and len(lst) == 2 and
-                                id(aseg) not in consumed_seg_ids and
-                                id(bseg) not in consumed_seg_ids)
-                branched = (has_same_net_through_conductor(
-                    net_id, layer, vertex, {id(aseg), id(bseg)})
-                    if can_contract else False)
-                can_contract = can_contract and not branched
-                anchored = is_same_net_anchor(net_id, layer, vertex) if can_contract else None
                 if _JOG_TRACE:
                     def ownership(s):
                         input_owner = (original_segment_ids is not None and
@@ -775,10 +843,11 @@ def chord_short_jogs(results, pcb_data: PCBData, scope_net_ids=None,
                         f"chord={afar[0]:.3f},{afar[1]:.3f}->{bfar[0]:.3f},{bfar[1]:.3f}")
                 if can_contract:
                     if anchored:
-                        consumed_seg_ids.add(id(anchored_arm_to_consume(
-                            net_id, layer, aseg, afar, aw, bseg, bfar, bw)))
+                        consumed_seg_ids.add(id(anchor_consumed))
                     else:
                         consumed_seg_ids.update((id(aseg), id(bseg)))
+                    for node, change in contraction_delta.items():
+                        projected_degree[node] += change
 
     if consumed_seg_ids:
         for r in results:
