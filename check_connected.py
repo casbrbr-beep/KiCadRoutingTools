@@ -11,6 +11,7 @@ from typing import List, Dict, Set, Tuple, Optional
 from collections import defaultdict
 from kicad_parser import parse_kicad_pcb, Segment, Via, Pad, PCBData, Zone
 from net_queries import expand_pad_layers
+from routing_utils import via_copper_span
 
 
 def point_in_polygon(x: float, y: float, polygon: List[Tuple[float, float]]) -> bool:
@@ -448,13 +449,7 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     via_repr_id = {}        # via_idx -> a representative point id (layers all unioned)
     via_copper_layers = {}  # via_idx -> set of copper layers the via spans
     for via_idx, via in enumerate(vias):
-        if via.layers:
-            if 'F.Cu' in via.layers and 'B.Cu' in via.layers:
-                via_layers = all_copper_layers
-            else:
-                via_layers = via.layers
-        else:
-            via_layers = all_copper_layers
+        via_layers = via_copper_span(via, all_copper_layers)
 
         via_size = getattr(via, 'size', 0.6)  # Default via size if not available
         via_ids = []

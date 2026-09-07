@@ -13,7 +13,7 @@ import numpy as np
 
 from kicad_parser import PCBData, Segment, Via, Pad, Zone
 from routing_config import GridRouteConfig, GridCoord
-from routing_utils import pos_key, segment_length, POSITION_DECIMALS, build_layer_map
+from routing_utils import pos_key, segment_length, POSITION_DECIMALS, build_layer_map, via_copper_span
 from geometry_utils import UnionFind
 from routing_constants import BGA_DEFAULT_EDGE_TOLERANCE, BGA_EDGE_DETECTION_TOLERANCE
 
@@ -271,7 +271,7 @@ def get_copper_connected_terminal_groups(
     Returns {pad_info index -> component id}. Terminals that cannot be tied
     to any copper/pad point each get a unique (negative) component.
     """
-    components, _copper, _segs = get_terminal_component_info(
+    components, _copper, _segs, _vias = get_terminal_component_info(
         pcb_data, net_id, pad_info)
     return components
 
@@ -280,13 +280,14 @@ def get_terminal_component_info(
     pcb_data: PCBData,
     net_id: int,
     pad_info: List[Tuple],
-) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, List[Segment]]]:
+) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, List[Segment]], Dict[int, List[Via]]]:
     """get_copper_connected_terminal_groups plus per-component copper (#348).
 
-    Returns (components, copper_count, segs_by_component):
+    Returns (components, copper_count, segs_by_component, vias_by_component):
       components        -- {pad_info index -> component id} (see the wrapper)
       copper_count      -- {component id -> number of existing net segments}
       segs_by_component -- {component id -> [existing net Segment, ...]}
+      vias_by_component -- {component id -> [existing net Via, ...]}
     The phase-1-exhausted fallback uses copper_count to pick the copper-richest
     base island and segs_by_component to seed tap sources from exactly that
     island's copper. Stub terminals resolve through the same nearest-endpoint
@@ -357,7 +358,44 @@ def get_terminal_component_info(
         root = uf.find(2 * si)
         copper_count[root] = copper_count.get(root, 0) + 1
         segs_by_component.setdefault(root, []).append(seg)
-    return components, copper_count, segs_by_component
+    vias_by_component: Dict[int, List[Via]] = {}
+    for vi, rep in graph.get('via_index_repr', {}).items():
+        vias_by_component.setdefault(uf.find(rep), []).append(net_vias[vi])
+    return components, copper_count, segs_by_component, vias_by_component
+
+
+def component_via_access(pcb_data, vias, config):
+    """Grid access -> original copper coordinate for graph-owned vias only.
+
+    The caller supplies one physical component's vias, never a net-wide list.
+    Barrel endpoints bound the span; an unknown span exposes only named layers.
+    """
+    coord = GridCoord(config.grid_step)
+    access = {}
+    for via in vias:
+        span = via_copper_span(via, config.layers)
+        gx, gy = coord.to_grid(via.x, via.y)
+        for li, layer in enumerate(config.layers):
+            if layer in span:
+                access.setdefault((gx, gy, li), (via.x, via.y, layer))
+    return access
+
+
+def get_terminal_access_maps(pcb_data, net_id, pad_info, config):
+    """Keep terminal/MST identity, exposing only its physical component's vias."""
+    components, _, _, vias = get_terminal_component_info(pcb_data, net_id, pad_info)
+    maps = []
+    for i, info in enumerate(pad_info):
+        obj = info[5] if len(info) > 5 else None
+        layers = (range(len(config.layers))
+                  if obj is not None and '*.Cu' in getattr(obj, 'layers', [])
+                  else [info[2]])
+        access = {(info[0], info[1], li): (info[3], info[4], config.layers[li])
+                  for li in layers}
+        for key, original in component_via_access(pcb_data, vias.get(components[i], []), config).items():
+            access.setdefault(key, original)
+        maps.append(access)
+    return maps
 
 
 def compute_component_mst_edges(
@@ -643,6 +681,7 @@ def get_stub_vias(pcb_data: PCBData, net_id: int, stub_segments: List[Segment],
 
     # Find vias at these positions
     net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
+
     stub_vias = []
     for via in net_vias:
         for px, py in positions:
@@ -747,9 +786,19 @@ def get_net_endpoints(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
     net_pads = drop_off_board_pads(pcb_data, pcb_data.pads_by_net.get(net_id, []))
     net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
 
+    # Single-ended sources must represent physical copper components, not
+    # endpoint-coincidence fragments of the same via/pad/T-junction.
+    physical_groups = None
+    group_vias = {}
+    if net_segments and not use_stub_free_ends:
+        _, _, segs_by_component, vias_by_component = get_terminal_component_info(pcb_data, net_id, [])
+        physical_groups = list(segs_by_component.values())
+        group_vias = {id(group): vias_by_component.get(cid, [])
+                      for cid, group in segs_by_component.items()}
+
     # Case 1: Multiple segment groups
     if len(net_segments) >= 2:
-        groups = find_connected_groups(net_segments, vias=net_vias)
+        groups = physical_groups if physical_groups is not None else find_connected_groups(net_segments, vias=net_vias)
         if len(groups) >= 2:
             groups.sort(key=len, reverse=True)
 
@@ -833,12 +882,25 @@ def get_net_endpoints(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
                         if (gx1, gy1) != (gx2, gy2):
                             targets.append((gx2, gy2, layer_idx, seg.end_x, seg.end_y))
 
+                # A via at a stub tip is usable on its other copper layers
+                # even when this island has no track on those layers yet.
+                # Keep this out of the differential free-end path: its launch
+                # policy deliberately excludes the buried BGA via anchor.
+                for group, endpoints in ((source_segs, sources), (target_segs, targets)):
+                    seen = set(endpoints)
+                    access = component_via_access(pcb_data, group_vias.get(id(group), []), config)
+                    for (gx, gy, li), (x, y, _) in access.items():
+                        endpoint = (gx, gy, li, x, y)
+                        if endpoint not in seen:
+                            endpoints.append(endpoint)
+                            seen.add(endpoint)
+
             if sources and targets:
                 return sources, targets, None
 
     # Case 2: One segment group + unconnected pads
     if len(net_segments) >= 1 and len(net_pads) >= 1:
-        groups = find_connected_groups(net_segments, vias=net_vias)
+        groups = physical_groups if physical_groups is not None else find_connected_groups(net_segments, vias=net_vias)
         if len(groups) == 1:
             # Check if any pad is NOT connected to the segment group
             seg_group = groups[0]
@@ -968,7 +1030,7 @@ def get_net_endpoints(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
     if len(net_segments) == 0 and len(net_pads) < 2:
         return [], [], f"Net has no segments and only {len(net_pads)} pad(s) - need at least 2 endpoints"
     if len(net_segments) >= 1:
-        groups = find_connected_groups(net_segments, vias=net_vias)
+        groups = physical_groups if physical_groups is not None else find_connected_groups(net_segments, vias=net_vias)
         if len(groups) == 1:
             return [], [], "Net segments are already connected (single group) with no unconnected pads"
 

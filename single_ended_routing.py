@@ -14,7 +14,7 @@ from terminal_colors import YELLOW, GREEN, RESET
 from dataclasses import replace
 from kicad_parser import PCBData, Segment, Via
 from routing_config import GridRouteConfig, GridCoord
-from routing_utils import build_layer_map, pad_rect_halfspan
+from routing_utils import build_layer_map, pad_rect_halfspan, via_copper_span
 from connectivity import (
     get_net_endpoints,
     get_multipoint_net_pads,
@@ -2345,6 +2345,8 @@ def route_multipoint_main(
     # coincidence filter routed redundant loops between overlap-joined
     # escapes -- butterstick DQ5).
     pad_components = get_copper_connected_terminal_groups(pcb_data, net_id, pad_info)
+    from connectivity import get_terminal_access_maps
+    terminal_access = get_terminal_access_maps(pcb_data, net_id, pad_info, config)
     num_components = len(set(pad_components.values()))
     if num_components < len(pad_info):
         print(f"  Existing copper joins {len(pad_info)} terminals into "
@@ -2460,20 +2462,11 @@ def route_multipoint_main(
         pad_a = pad_info[idx_a]
         pad_b = pad_info[idx_b]
 
-        # For through-hole pads, create sources/targets on ALL layers (router
-        # can reach any layer) - avoids unnecessary vias
-        pad_a_obj = pad_a[5] if len(pad_a) > 5 else None
-        pad_b_obj = pad_b[5] if len(pad_b) > 5 else None
-
-        if pad_a_obj and hasattr(pad_a_obj, 'layers') and '*.Cu' in pad_a_obj.layers:
-            sources = [(pad_a[0], pad_a[1], layer_idx) for layer_idx in range(len(layer_names))]
-        else:
-            sources = [(pad_a[0], pad_a[1], pad_a[2])]  # (gx, gy, layer_idx)
-
-        if pad_b_obj and hasattr(pad_b_obj, 'layers') and '*.Cu' in pad_b_obj.layers:
-            targets = [(pad_b[0], pad_b[1], layer_idx) for layer_idx in range(len(layer_names))]
-        else:
-            targets = [(pad_b[0], pad_b[1], pad_b[2])]
+        # Preserve the MST terminals, adding only graph-owned via access.
+        source_access = terminal_access[idx_a]
+        target_access = terminal_access[idx_b]
+        sources = list(source_access)
+        targets = list(target_access)
 
         # Mark source/target cells (same-net pad cells; safe to accumulate)
         for gx, gy, layer in sources + targets:
@@ -2521,7 +2514,7 @@ def route_multipoint_main(
             # island -- terminal count can't break the tie, copper can).
             # Stub terminals resolve inside the helper.
             from connectivity import get_terminal_component_info
-            _comps, _copper, _ = get_terminal_component_info(
+            _comps, _copper, _, _vias = get_terminal_component_info(
                 pcb_data, net_id, pad_info)
             _best = max(range(len(pad_info)),
                         key=lambda i: _copper.get(_comps.get(i), 0))
@@ -2568,15 +2561,20 @@ def route_multipoint_main(
     if reversed_path:
         pad_a, pad_b = pad_b, pad_a
         idx_a, idx_b = idx_b, idx_a
+        source_access, target_access = target_access, source_access
 
     # Get through-hole pad positions for this net (layer transitions without via)
     through_hole_positions = get_same_net_through_hole_positions(pcb_data, net_id, config)
 
-    # Convert path to segments/vias
+    # Convert the chosen access, not an unchosen representative stub.
+    start_original = source_access.get(tuple(path[0]),
+        (pad_a[3], pad_a[4], layer_names[path[0][2]]))
+    end_original = target_access.get(tuple(path[-1]),
+        (pad_b[3], pad_b[4], layer_names[path[-1][2]]))
     segments, vias = _path_to_segments_vias(
         path, coord, layer_names, net_id, config,
-        (pad_a[3], pad_a[4], layer_names[pad_a[2]]),  # start_original
-        (pad_b[3], pad_b[4], layer_names[pad_b[2]]),  # end_original
+        start_original,
+        end_original,
         through_hole_positions,
         pcb_data
     )
@@ -2593,7 +2591,7 @@ def route_multipoint_main(
     # passes above rebuild widths and would otherwise restore a grazing terminal leg
     # to base/power width, undoing the graze-neck applied during conversion.
     _neck_route_terminal_grazes(segments, path, coord,
-                                (pad_a[3], pad_a[4]), (pad_b[3], pad_b[4]),
+                                start_original[:2], end_original[:2],
                                 pcb_data, net_id, config)
     # Fab-floor via dropped inside a boxed main-edge pad to unblock it (#189).
     vias = list(vias) + main_unblock_vias
@@ -2638,7 +2636,7 @@ def get_all_segment_tap_points(
 
     Returns list of (gx, gy, layer_idx, orig_x, orig_y) for each point.
     Points are sampled at grid resolution along each segment.
-    Vias are added on ALL layers (they connect all copper layers).
+    Vias are added only on layers within their barrel span.
     Sorted by grid coordinates for deterministic iteration.
     """
     # Use dict keyed by (gx, gy, layer_idx) to deduplicate while keeping original coords
@@ -2671,11 +2669,12 @@ def get_all_segment_tap_points(
                 if key not in tap_points:
                     tap_points[key] = (x, y)
 
-    # Add vias on ALL layers (vias connect all copper layers)
+    # Add vias only on the physical barrel span (including intermediate layers).
     if vias:
         for via in vias:
             gx, gy = coord.to_grid(via.x, via.y)
-            for layer_idx in range(len(layer_names)):
+            for layer in via_copper_span(via, layer_names):
+                layer_idx = layer_map[layer]
                 key = (gx, gy, layer_idx)
                 if key not in tap_points:
                     tap_points[key] = (via.x, via.y)
@@ -2752,6 +2751,8 @@ def _route_multipoint_taps_impl(
     mst_edges = main_result.get('mst_edges', [])
     pad_components = main_result.get('pad_components', {i: i for i in range(len(pad_info))})
     waypoint_buckets = main_result.get('waypoint_buckets', {})  # per-edge corridor waypoints
+    from connectivity import get_terminal_access_maps
+    terminal_access = get_terminal_access_maps(pcb_data, net_id, pad_info, config)
 
     # Build set of "routed components" - components with at least one explicitly routed pad
     # Pads in zone-connected components are effectively routed if any pad in that component is routed
@@ -2818,27 +2819,16 @@ def _route_multipoint_taps_impl(
     source_extra_vias: List = []
     if main_result.get('phase1_exhausted'):
         from connectivity import get_terminal_component_info
-        _comps, _copper, _segs_by_comp = get_terminal_component_info(
+        _comps, _copper, _segs_by_comp, _vias_by_comp = get_terminal_component_info(
             pcb_data, net_id, pad_info)
         _base_comps = {_comps.get(_i) for _i in routed_indices}
-        _base_ends = []
         for _c in _base_comps:
+            source_extra_vias.extend(_vias_by_comp.get(_c, []))
             for _s in _segs_by_comp.get(_c, []):
                 # SOURCE-ONLY list: never into all_segments, whose final value
                 # becomes the result's new_segments (re-emitting existing
                 # copper would duplicate it in the output).
                 source_extra_segments.append(_s)
-                _base_ends.append((_s.start_x, _s.start_y))
-                _base_ends.append((_s.end_x, _s.end_y))
-        _net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
-        # Existing vias touching the included base copper become tap points
-        # too (no in-progress ring: pcb_data vias already govern same-net via
-        # spacing in the obstacle build).
-        for _v in _net_vias:
-            _vr = (getattr(_v, 'size', 0.5) or 0.5) / 2 + 0.02
-            if any((abs(_v.x - _ex) <= _vr and abs(_v.y - _ey) <= _vr)
-                   for _ex, _ey in _base_ends):
-                source_extra_vias.append(_v)
         if source_extra_segments or source_extra_vias:
             print(f"  Seeding tap sources from the base island's existing "
                   f"copper: {len(source_extra_segments)} segment(s), "
@@ -2999,15 +2989,10 @@ def _route_multipoint_taps_impl(
             print(f"      ERROR: No sources available for routing")
             continue
 
-        # For through-hole pads, create targets on ALL layers (router can reach any layer)
+        # Preserve the selected terminal, exposing its component-owned vias.
         tgt_gx, tgt_gy = tgt_pad[0], tgt_pad[1]
-        tgt_pad_obj = tgt_pad[5]
-        if hasattr(tgt_pad_obj, 'layers') and '*.Cu' in tgt_pad_obj.layers:
-            # Through-hole pad - can connect on any copper layer
-            targets = [(tgt_gx, tgt_gy, layer_idx) for layer_idx in range(len(layer_names))]
-        else:
-            # SMD pad or specific layer - use the layer from pad_info
-            targets = [(tgt_gx, tgt_gy, tgt_pad[2])]
+        target_access = terminal_access[tgt_idx]
+        targets = list(target_access)
 
         # Mark source/target cells
         for gx, gy, layer in sources + targets:
@@ -3078,11 +3063,12 @@ def _route_multipoint_taps_impl(
 
         # Convert path to segments/vias
         # Use the actual end layer from the path (router may reach through-hole pad on any layer)
-        path_end_layer = layer_names[path[-1][2]]
+        end_original = target_access.get(tuple(path[-1]),
+            (tgt_x, tgt_y, layer_names[path[-1][2]]))
         segments, vias = _path_to_segments_vias(
             path, coord, layer_names, net_id, config,
             (tap_x, tap_y, tap_layer),  # start_original (actual tap point used)
-            (tgt_x, tgt_y, path_end_layer),  # end_original (target pad on actual reached layer)
+            end_original,
             through_hole_positions,
             pcb_data
         )
@@ -3098,7 +3084,7 @@ def _route_multipoint_taps_impl(
         # passes rebuild widths and would otherwise restore a grazing terminal leg to
         # base/power width, undoing the graze-neck applied during conversion.
         _neck_route_terminal_grazes(segments, path, coord,
-                                    (tap_x, tap_y), (tgt_x, tgt_y),
+                                    (tap_x, tap_y), end_original[:2],
                                     pcb_data, net_id, config)
         # Any fab-floor via dropped INSIDE the boxed target pad to unblock this
         # edge (issue #189) -- it connects the inner-layer path end to the pad by

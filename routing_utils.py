@@ -17,6 +17,31 @@ import numpy as np
 from kicad_parser import Segment, POSITION_DECIMALS
 
 
+def via_copper_span(via, copper_layers):
+    """Return available copper layers within a via's physical barrel span.
+
+    KiCad stores only barrel endpoints, not each intermediate layer. Compare
+    physical layer numbers, since the caller may route only a subset (F/B).
+    Missing/unknown endpoint metadata never grants an all-layer connection.
+    """
+    def rank(layer):
+        if layer == 'F.Cu':
+            return (0, 0)
+        if layer == 'B.Cu':
+            return (2, 0)
+        if layer.startswith('In') and layer.endswith('.Cu') and layer[2:-3].isdigit():
+            return (1, int(layer[2:-3]))
+        return None
+
+    endpoints = list(getattr(via, 'layers', []) or [])
+    ranks = [rank(layer) for layer in endpoints]
+    if len(endpoints) == 2 and all(value is not None for value in ranks):
+        lo, hi = sorted(ranks)
+        return [layer for layer in copper_layers
+                if rank(layer) is not None and lo <= rank(layer) <= hi]
+    return [layer for layer in copper_layers if layer in endpoints]
+
+
 # --- Rotation-aware pad-rectangle geometry -------------------------------------
 # A pad's size_x/size_y are board-resolved (axis-aligned for orthogonal pads);
 # any residual tilt is carried in pad.rect_rotation (0 for the common case, a
