@@ -139,6 +139,27 @@ def main():
     check("net-less decoration still moved to silk",
           out.count('(layer "F.SilkS")') == 1)
 
+    # Stock net-tie bridges have no per-shape net: preserve both sides and
+    # multiple groups, regardless of reference/name and metadata ordering.
+    for layer in ('F.Cu', 'B.Cu'):
+        bridge = f'''(fp_poly (pts (xy -0.5 -0.25) (xy 0.5 -0.25)
+            (xy 0.5 0.25) (xy -0.5 0.25))
+            (stroke (width 0) (type solid)) (fill yes) (layer "{layer}"))'''
+        tie = f'''(footprint "Generic:Bond" (layer "{layer}")
+            (property "Description" "unbalanced ) parenthesis")
+            {bridge}
+            (pad "1" smd circle (at -0.5 0) (size 0.5 0.5)
+                (layers "{layer}") (net "RETURN_SENSE"))
+            (pad "2" smd circle (at 0.5 0) (size 0.5 0.5)
+                (layers "{layer}") (net "GND"))
+            (net_tie_pad_groups "1, 2" "3, 4"))'''
+        artwork = f'(footprint "Logo" (layer "{layer}") {bridge})'
+        source = f'(kicad_pcb {artwork} {tie} {artwork})'
+        out = move_copper_graphics_to_silkscreen(source)
+        check(f"{layer} net-tie bridge and groups preserved byte-for-byte", tie in out)
+        check(f"{layer} adjacent decoration still moved", out.count('(layer "' + layer.replace('.Cu', '.SilkS') + '")') == 2)
+        check(f"{layer} net-tie preservation idempotent", move_copper_graphics_to_silkscreen(out) == out)
+
     # -- A7: locked arcs parse; locked segment layer-mod applies -------------
     print("\nA7: locked-token family")
     arc_board = '''(kicad_pcb

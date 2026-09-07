@@ -7,7 +7,7 @@ import re
 import uuid
 from typing import List, Dict, Tuple, Optional
 
-from kicad_parser import Pad, is_kicad_10, _unescape_kicad_string
+from kicad_parser import Pad, is_kicad_10, _unescape_kicad_string, find_matching_paren
 from routing_utils import pos_key, POSITION_DECIMALS
 
 
@@ -95,9 +95,8 @@ def move_copper_text_to_silkscreen(content: str) -> str:
     return ''.join(result_parts)
 
 
-# Graphic primitives that make up copper logos/artwork (no net). Functional copper
-# is zones / segments / vias / pads — never standalone graphics — so moving these
-# off copper is safe and only affects decoration.
+# Copper graphics may also form functional bridges inside net-tie footprints;
+# those have no per-shape net because they deliberately connect different nets.
 _COPPER_GRAPHIC_TAGS = (
     'fp_poly', 'gr_poly', 'fp_line', 'gr_line', 'fp_circle', 'gr_circle',
     'fp_arc', 'gr_arc', 'fp_rect', 'gr_rect', 'fp_curve', 'gr_curve',
@@ -115,10 +114,21 @@ def move_copper_graphics_to_silkscreen(content: str) -> str:
     relocating to silkscreen preserves them visually while taking them out of
     copper. A NET-TIED copper graphic is real functional copper (#337 models it
     as an immutable obstacle and DRC treats it as copper) and is LEFT IN PLACE --
-    moving it would delete a real connection.
+    moving it would delete a real connection. Likewise preserve copper graphics
+    in footprints declaring net_tie_pad_groups: their bridges intentionally have
+    no single net assignment.
     """
     count = 0
     for tag in _COPPER_GRAPHIC_TAGS:
+        # Recompute offsets after each tag pass, since layer names change length.
+        # Use the parser's quote-aware scanner: a parenthesis in a property must
+        # not truncate the owning footprint and expose its bridge to relocation.
+        tie_spans = []
+        for match in re.finditer(r'\((?:footprint|module)\s', content):
+            stop = find_matching_paren(content, match.start())
+            footprint = content[match.start():stop]
+            if re.search(r'\(net_tie_pad_groups\s', footprint):
+                tie_spans.append((match.start(), stop))
         token = '(' + tag
         tlen = len(token)
         result_parts = []
@@ -160,7 +170,8 @@ def move_copper_graphics_to_silkscreen(content: str) -> str:
             if not net_tied:
                 name_match = re.search(r'\(net\s+"((?:[^"\\]|\\.)*)"\)', block)
                 net_tied = bool(name_match and name_match.group(1) != '')
-            if layer_match and not net_tied:
+            in_net_tie = any(a <= start < b for a, b in tie_spans)
+            if layer_match and not net_tied and not in_net_tie:
                 layer = layer_match.group(1)
                 new_layer = 'F.SilkS' if layer == 'F.Cu' else 'B.SilkS'
                 block = block.replace(f'(layer "{layer}")', f'(layer "{new_layer}")')
