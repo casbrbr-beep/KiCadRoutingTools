@@ -15,6 +15,8 @@ requests keep the old download path.
 import os
 import subprocess
 import sys
+import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -151,3 +153,66 @@ def test_explicit_tag_overrides_the_guard(monkeypatch):
     downloads, builds = _run_main(monkeypatch, ['--tag', 'v0.20.1'],
                                   crate_matches=False)
     assert (downloads, builds) == (1, 0)
+
+
+class SourceBuildTests(unittest.TestCase):
+    """A source build must not silently resolve a different dependency graph."""
+
+    def test_source_build_uses_lock_and_stages_verified_binary(self):
+        with patch.object(build_router.subprocess, 'run') as run, \
+                patch.object(build_router.shutil, 'copy2') as copy, \
+                patch.object(build_router, '_remove_stale_copies') as clean, \
+                patch.object(build_router, '_verify_import', return_value=True) as verify:
+            run.return_value.returncode = 0
+            build_router.build_from_source('checkout', 'crate')
+            run.assert_called_once_with(
+                ['cargo', 'build', '--release', '--locked'],
+                cwd='crate', capture_output=False)
+            lib = ('grid_router.dll' if sys.platform == 'win32' else
+                   'libgrid_router.dylib' if sys.platform == 'darwin' else
+                   'libgrid_router.so')
+            module = 'grid_router.pyd' if sys.platform == 'win32' else 'grid_router.so'
+            copy.assert_called_once_with(os.path.join('crate', 'target', 'release', lib),
+                                         os.path.join('crate', module))
+            clean.assert_called_once_with('checkout')
+            verify.assert_called_once_with('crate')
+
+    def test_cargo_failure_never_stages_or_imports(self):
+        with patch.object(build_router.subprocess, 'run') as run, \
+                patch.object(build_router.shutil, 'copy2') as copy, \
+                patch.object(build_router, '_verify_import') as verify:
+            run.return_value.returncode = 101
+            with self.assertRaises(SystemExit) as raised:
+                build_router.build_from_source('checkout', 'crate')
+            self.assertEqual(raised.exception.code, 1)
+            run.assert_called_once_with(
+                ['cargo', 'build', '--release', '--locked'],
+                cwd='crate', capture_output=False)
+            copy.assert_not_called()
+            verify.assert_not_called()
+
+    def test_missing_cargo_never_stages_or_imports(self):
+        with patch.object(build_router.subprocess, 'run', side_effect=FileNotFoundError) as run, \
+                patch.object(build_router.shutil, 'copy2') as copy, \
+                patch.object(build_router, '_verify_import') as verify:
+            with self.assertRaises(SystemExit) as raised:
+                build_router.build_from_source('checkout', 'crate')
+            self.assertEqual(raised.exception.code, 1)
+            run.assert_called_once()
+            copy.assert_not_called()
+            verify.assert_not_called()
+
+    def test_unimportable_built_binary_fails(self):
+        with patch.object(build_router.subprocess, 'run') as run, \
+                patch.object(build_router.shutil, 'copy2'), \
+                patch.object(build_router, '_remove_stale_copies'), \
+                patch.object(build_router, '_verify_import', return_value=False) as verify:
+            run.return_value.returncode = 0
+            with self.assertRaises(SystemExit) as raised:
+                build_router.build_from_source('checkout', 'crate')
+            self.assertEqual(raised.exception.code, 1)
+            verify.assert_called_once_with('crate')
+
+
+if __name__ == '__main__':
+    unittest.main()

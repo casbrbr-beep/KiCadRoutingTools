@@ -4,7 +4,7 @@
 By default this downloads a prebuilt binary matching your OS from the project's
 GitHub Releases page, so users do NOT need to install a Rust toolchain. If the
 download fails (no network, no matching release, etc.) it falls back to a local
-`cargo build --release`. Pass --from-source to skip the download and build
+`cargo build --release --locked`. Pass --from-source to skip the download and build
 locally; pass --tag vX.Y.Z to pin a specific release.
 
 In a git checkout whose rust_router/ differs from main (a branch carrying crate
@@ -248,11 +248,11 @@ def try_download_prebuilt(script_dir, rust_dir, tag):
 
 
 def build_from_source(script_dir, rust_dir):
-    """Build the Rust router module locally with cargo."""
+    """Build locally without changing the committed dependency resolution."""
     print("Building Rust router from source...")
     try:
         result = subprocess.run(
-            ['cargo', 'build', '--release'],
+            ['cargo', 'build', '--release', '--locked'],
             cwd=rust_dir,
             capture_output=False
         )
