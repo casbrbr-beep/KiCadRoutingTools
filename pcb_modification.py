@@ -881,7 +881,9 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
 
     Only gaps up to ``max_gap_factor`` x the stub's track width are closed. Adds
     the connector to ``results`` (and pcb_data) so both the CLI writer and the GUI
-    pick it up. Returns the number of connectors added.
+    pick it up. A target already reached by an exact same-layer endpoint path
+    is not a gap: suppress that redundant connector, even when the source is a
+    degree-one via landing. Returns the number of connectors added.
     """
     coord_clear = config.clearance
     added = 0
@@ -892,7 +894,9 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
     # snap toward a reverse-mount LED pad's bbox corner ran straight across
     # the LED's window cutout.
     from check_drc import (board_edge_geometry, _point_on_board,
-                           _segment_to_rings_distance)
+                           _segment_to_rings_distance, point_to_pad_distance)
+    from geometry_utils import UnionFind
+    from routing_utils import via_copper_span
     edge_rings, edge_outer, edge_cutouts = board_edge_geometry(
         getattr(pcb_data, 'board_info', None))
 
@@ -914,16 +918,44 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
                 continue
             # Degree-1 endpoints on this layer (exact-coord coincidence).
             deg = {}
+            component = UnionFind()
             for s in segs:
                 deg[(s.start_x, s.start_y)] = deg.get((s.start_x, s.start_y), 0) + 1
                 deg[(s.end_x, s.end_y)] = deg.get((s.end_x, s.end_y), 0) + 1
+                component.union((s.start_x, s.start_y), (s.end_x, s.end_y))
+
+            def target_is_connected(point, kind, target):
+                # Deliberately a sufficient, not exhaustive, proof. Do not round
+                # vertices, bridge near misses, or infer cross-layer continuity.
+                # Skipping every via/pad-anchored SOURCE instead would suppress
+                # legitimate snaps to a disconnected target (issue #209).
+                if kind == 'segment':
+                    return component.connected(point, (target.start_x, target.start_y))
+                if kind == 'via':
+                    return (bool(via_copper_span(target, [lyr])) and
+                            component.connected(point, (target.x, target.y)))
+                # Only a vertex on the selected pad's actual, supported copper
+                # shape proves the return path. In particular, a roundrect's
+                # bounding-box corner is NOT a copper anchor. Unsupported or
+                # incomplete pad geometry cannot justify suppressing a repair.
+                if (getattr(target, 'pad_type', None) == 'np_thru_hole' or
+                        getattr(target, 'shape', None) not in
+                        ('rect', 'roundrect', 'circle', 'oval') or
+                        not hasattr(target, 'rect_rotation') or
+                        (target.shape == 'roundrect' and
+                         not hasattr(target, 'roundrect_rratio'))):
+                    return False
+                return any(component.connected(point, vertex) and
+                           point_to_pad_distance(*vertex, target) == 0.0
+                           for vertex in deg)
+
             for s in segs:
                 for (px, py) in ((s.start_x, s.start_y), (s.end_x, s.end_y)):
                     if deg[(px, py)] != 1:
                         continue
                     w = s.width
                     limit = max_gap_factor * w
-                    best = None  # (gap, target_point)
+                    best = None  # (gap, target_point, target_kind, target_object)
                     # nearest same-net trace on this layer (a real T-junction)
                     for o in segs:
                         if o is s:
@@ -936,7 +968,7 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
                         fx, fy = o.start_x + t * dx, o.start_y + t * dy
                         g = math.hypot(px - fx, py - fy)
                         if best is None or g < best[0]:
-                            best = (g, (fx, fy))
+                            best = (g, (fx, fy), 'segment', o)
                     # nearest same-net pad on this layer (land on its copper)
                     for pad in net_pads:
                         if not (lyr in pad.layers or any('*' in L for L in pad.layers)):
@@ -959,7 +991,7 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
                             continue
                         tp, g = _nearest_pad_point(px, py, pad)
                         if best is None or g < best[0]:
-                            best = (g, tp)
+                            best = (g, tp, 'pad', pad)
                     # nearest same-net via (vias span layers): land just inside it
                     for v in net_vias:
                         dc = math.hypot(px - v.x, py - v.y)
@@ -970,11 +1002,13 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
                         tp = (px + ux * max(0.0, dc - 0.9 * r), py + uy * max(0.0, dc - 0.9 * r))
                         g = math.hypot(px - tp[0], py - tp[1])
                         if best is None or g < best[0]:
-                            best = (g, tp)
+                            best = (g, tp, 'via', v)
 
                     if best is None or not (1e-4 < best[0] <= limit):
                         continue  # already touching, no target, or gap too big
                     tx, ty = best[1]
+                    if target_is_connected((px, py), best[2], best[3]):
+                        continue  # exact return path: a snap would add a loop
 
                     # Don't add a connector coincident with an existing same-net
                     # segment (issue #209): the endpoint only looked loose because
@@ -1006,6 +1040,7 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
                     segs.append(conn)  # so a later endpoint sees it connected
                     deg[(px, py)] = deg.get((px, py), 0) + 1
                     deg[(tx, ty)] = deg.get((tx, ty), 0) + 1
+                    component.union((px, py), (tx, ty))
                     added += 1
 
     if new_conns:
