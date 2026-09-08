@@ -583,6 +583,10 @@ def move_copper_graphics_to_silkscreen_board(board):
     for drawing in board.GetDrawings():
         _relocate(drawing)
     for footprint in board.GetFootprints():
+        # Net-tie bridges deliberately have no single net assignment. Match
+        # the CLI writer's footprint ownership guard, not a reference/name.
+        if footprint.IsNetTie():
+            continue
         for item in footprint.GraphicalItems():
             _relocate(item)
     return moved
