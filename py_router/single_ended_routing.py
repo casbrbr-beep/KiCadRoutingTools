@@ -3145,26 +3145,42 @@ def _route_connection_at_margin(router, obstacles, config, sources, targets, tra
     return (spine, total, [], [], False, total, 0)
 
 
-def _pad_all_layer_reach(pcb_data: PCBData, pad_obj) -> bool:
-    """True when the pad is reachable on EVERY routing layer: a through-hole
-    pad ('*.Cu'), or an SMD pad with a same-net via whose barrel covers the
-    pad center (a stub-layer-switch or via-in-pad escape via). Arriving at
-    that cell on ANY layer lands the connection -- if the target set does
-    not say so, a route ending on the via under the pad reads as a miss and
-    the pad stays 'failed' with its own escape sitting right there."""
+def _pad_reachable_layers(pcb_data: PCBData, pad_obj, layer_names) -> set:
+    """Copper layers reachable at a terminal's actual center.
+
+    An overlapping same-net barrel adds only its physical span, and only
+    when it touches the pad's own layer. Island maps separately expose the
+    original coordinates of connected vias away from the pad center.
+    """
+    from connectivity import via_copper_layers
+    from net_queries import expand_pad_layers
     if pad_obj is None or not hasattr(pad_obj, 'layers'):
-        return False
-    if '*.Cu' in pad_obj.layers:
-        return True
+        return set()
+    if getattr(pad_obj, 'pad_type', None) == 'np_thru_hole':
+        return set()
+    board_layers = list(getattr(getattr(pcb_data, 'board_info', None),
+                                'copper_layers', None) or ())
+    physical_layers = list(dict.fromkeys([*board_layers, *layer_names,
+                                         *pad_obj.layers]))
+    pad_layers = set(expand_pad_layers(pad_obj.layers, physical_layers))
+    reached = set(pad_layers)
     nid = getattr(pad_obj, 'net_id', None)
     if not nid:
-        return False
+        return reached & set(layer_names)
     px, py = pad_obj.global_x, pad_obj.global_y
     for v in pcb_data.vias:
-        if v.net_id == nid and \
+        span = via_copper_layers(v, physical_layers)
+        if v.net_id == nid and pad_layers & span and \
                 math.hypot(v.x - px, v.y - py) <= (v.size or 0) / 2 + 1e-3:
-            return True
-    return False
+            reached.update(span)
+    return reached & set(layer_names)
+
+
+def _pad_all_layer_reach(pcb_data: PCBData, pad_obj) -> bool:
+    """Compatibility predicate for a terminal reaching the whole board stack."""
+    layers = list(getattr(getattr(pcb_data, 'board_info', None),
+                          'copper_layers', None) or ['F.Cu', 'B.Cu'])
+    return set(layers) <= _pad_reachable_layers(pcb_data, pad_obj, layers)
 
 
 def _dense_fanout_refs(pcb_data: PCBData) -> set:
@@ -3905,19 +3921,20 @@ def route_multipoint_main(
         pad_a = pad_info[idx_a]
         pad_b = pad_info[idx_b]
 
-        # For through-hole pads, create sources/targets on ALL layers (router
-        # can reach any layer) - avoids unnecessary vias
+        # Expose the pad's own copper and the real span of any barrel at
+        # its center; a blind via cannot make the center an all-layer cell.
         pad_a_obj = pad_a[5] if len(pad_a) > 5 else None
         pad_b_obj = pad_b[5] if len(pad_b) > 5 else None
 
-        if _pad_all_layer_reach(pcb_data, pad_a_obj):
-            sources = [(pad_a[0], pad_a[1], layer_idx) for layer_idx in range(len(layer_names))]
-        else:
-            sources = [(pad_a[0], pad_a[1], pad_a[2])]  # (gx, gy, layer_idx)
-
-        if _pad_all_layer_reach(pcb_data, pad_b_obj):
-            targets = [(pad_b[0], pad_b[1], layer_idx) for layer_idx in range(len(layer_names))]
-        else:
+        source_layers = _pad_reachable_layers(pcb_data, pad_a_obj, layer_names)
+        target_layers = _pad_reachable_layers(pcb_data, pad_b_obj, layer_names)
+        sources = [(pad_a[0], pad_a[1], li) for li, layer in enumerate(layer_names)
+                   if layer in source_layers]
+        targets = [(pad_b[0], pad_b[1], li) for li, layer in enumerate(layer_names)
+                   if layer in target_layers]
+        if pad_a_obj is None:
+            sources = [(pad_a[0], pad_a[1], pad_a[2])]
+        if pad_b_obj is None:
             targets = [(pad_b[0], pad_b[1], pad_b[2])]
 
         # Island-wide launch: every cell of each endpoint's copper island is
@@ -4210,7 +4227,7 @@ def get_all_segment_tap_points(
 
     Returns list of (gx, gy, layer_idx, orig_x, orig_y) for each point.
     Points are sampled at grid resolution along each segment.
-    Vias are added on ALL layers (they connect all copper layers).
+    Vias are added only on copper layers within their physical barrel span.
     Sorted by grid coordinates for deterministic iteration.
     """
     # Use dict keyed by (gx, gy, layer_idx) to deduplicate while keeping original coords
@@ -4243,11 +4260,14 @@ def get_all_segment_tap_points(
                 if key not in tap_points:
                     tap_points[key] = (x, y)
 
-    # Add vias on ALL layers (vias connect all copper layers)
+    # Keep the island's via ownership and its physical span independent:
+    # belonging to this island never grants copper beyond the barrel ends.
     if vias:
+        from connectivity import via_copper_layers
         for via in vias:
             gx, gy = coord.to_grid(via.x, via.y)
-            for layer_idx in range(len(layer_names)):
+            for layer in via_copper_layers(via, layer_names):
+                layer_idx = layer_map[layer]
                 key = (gx, gy, layer_idx)
                 if key not in tap_points:
                     tap_points[key] = (via.x, via.y)
@@ -4582,7 +4602,7 @@ def _route_multipoint_taps_impl(
 
         # Get ALL points along existing segments and vias as potential tap sources
         # The router will find the shortest path from ANY of these points
-        # Vias are included on ALL layers since they connect all copper layers
+        # Vias contribute their physical barrel layers.
         all_tap_points = get_all_segment_tap_points(
             all_segments, coord, layer_names, vias=all_vias)
 
@@ -4601,21 +4621,15 @@ def _route_multipoint_taps_impl(
             sources = []
             tap_point_map = {}
 
-        # Add source pad position as a valid source (on all layers for
-        # through-hole pads and pads with a same-net via at their center)
-        if _pad_all_layer_reach(pcb_data, src_pad_obj):
-            # Reaches any copper layer
-            for layer_idx in range(len(layer_names)):
-                key = (src_gx, src_gy, layer_idx)
-                if key not in tap_point_map:
-                    sources.append(key)
-                    tap_point_map[key] = (src_x, src_y, layer_names[layer_idx])
-        else:
-            # SMD pad - use specific layer from pad_info
-            key = (src_gx, src_gy, src_pad[2])
+        # Keep source-center access separate from off-center island owners.
+        source_layers = _pad_reachable_layers(pcb_data, src_pad_obj, layer_names)
+        for layer_idx, layer in enumerate(layer_names):
+            if layer not in source_layers:
+                continue
+            key = (src_gx, src_gy, layer_idx)
             if key not in tap_point_map:
                 sources.append(key)
-                tap_point_map[key] = (src_x, src_y, layer_names[src_pad[2]])
+                tap_point_map[key] = (src_x, src_y, layer)
 
         # #545 F1: every cell of every ROUTED component's existing island is
         # a legal launch (its stubs, trunks, vias on all layers), exactly
@@ -4646,15 +4660,12 @@ def _route_multipoint_taps_impl(
             print(f"      ERROR: No sources available for routing")
             continue
 
-        # Targets on ALL layers for through-hole pads AND pads with a
-        # same-net via at their center (the router can land on any layer)
+        # Target-center access follows the same physical span as sources.
         tgt_gx, tgt_gy = tgt_pad[0], tgt_pad[1]
         tgt_pad_obj = tgt_pad[5]
-        if _pad_all_layer_reach(pcb_data, tgt_pad_obj):
-            targets = [(tgt_gx, tgt_gy, layer_idx) for layer_idx in range(len(layer_names))]
-        else:
-            # SMD pad or specific layer - use the layer from pad_info
-            targets = [(tgt_gx, tgt_gy, tgt_pad[2])]
+        target_layers = _pad_reachable_layers(pcb_data, tgt_pad_obj, layer_names)
+        targets = [(tgt_gx, tgt_gy, li) for li, layer in enumerate(layer_names)
+                   if layer in target_layers]
 
         # #545 F2: the TARGET pad's whole island is a legal landing -- a tap
         # reaching any cell of the island connects the component (the pad is
@@ -5031,20 +5042,14 @@ def _terminal_copper_on_layer(pcb_data, net_id, x, y, layer) -> bool:
         hh = (getattr(p, 'size_y', 0) or 0) / 2.0
         if abs(x - p.global_x) <= hw + tol and abs(y - p.global_y) <= hh + tol:
             return True
-    copper_layers = list(getattr(pcb_data.board_info, 'copper_layers', None) or [])
+    from connectivity import via_copper_layers
     for v in pcb_data.vias:
-        if v.net_id != net_id or len(v.layers or ()) < 2:
+        if v.net_id != net_id:
             continue
         radius = max((getattr(v, 'size', 0) or 0) / 2.0, tol)
         if math.hypot(x - v.x, y - v.y) > radius + tol:
             continue
-        span = list(v.layers)
-        if copper_layers and span[0] in copper_layers and span[1] in copper_layers:
-            i, j = copper_layers.index(span[0]), copper_layers.index(span[1])
-            spanned = copper_layers[min(i, j):max(i, j) + 1]
-        else:
-            spanned = span
-        if layer in spanned:
+        if layer in via_copper_layers(v, [layer]):
             return True
     return False
 

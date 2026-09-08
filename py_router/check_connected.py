@@ -1136,14 +1136,10 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     # Add vias - they connect all layers at one location
     via_repr_id = {}        # via_idx -> a representative point id (layers all unioned)
     via_copper_layers = {}  # via_idx -> set of copper layers the via spans
+    from connectivity import via_copper_layers as barrel_layers
     for via_idx, via in enumerate(vias):
-        if via.layers:
-            if 'F.Cu' in via.layers and 'B.Cu' in via.layers:
-                via_layers = all_copper_layers
-            else:
-                via_layers = via.layers
-        else:
-            via_layers = all_copper_layers
+        span = barrel_layers(via, all_copper_layers)
+        via_layers = [layer for layer in all_copper_layers if layer in span]
 
         via_size = getattr(via, 'size', 0.6)  # Default via size if not available
         via_ids = []

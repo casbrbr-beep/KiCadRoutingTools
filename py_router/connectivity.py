@@ -71,28 +71,23 @@ def _pad_touches_copper_group(pad, group, net_vias, routing_layers) -> bool:
     phantom-success bug.
     """
     from net_queries import expand_pad_layers
+    if getattr(pad, 'pad_type', None) == 'np_thru_hole':
+        return False
     px, py = pad.global_x, pad.global_y
-    pad_layers = expand_pad_layers(pad.layers, routing_layers)
+    physical_layers = list(dict.fromkeys([*routing_layers, *pad.layers]))
+    pad_layers = set(expand_pad_layers(pad.layers, physical_layers))
     reach_pad = min(pad.size_x, pad.size_y) / 4 if (pad.size_x and pad.size_y) else 0.05
-    # A via-in-pad fans an SMD pad out to every copper layer, so the
-    # group's copper may legitimately reach the pad on a layer the pad
-    # does not itself live on (e.g. an F.Cu pad escaped to B.Cu). Treat
-    # such a pad like a through-hole pad and skip the layer gate; else it
-    # is mis-classed as unconnected and the net is falsely promoted to a
-    # multi-point route that re-runs the already-routed leg. The test is
-    # deliberately a genuine via-IN-pad (via centre inside the pad
-    # rectangle), NOT mere annulus overlap: a same-net via merely grazing
-    # the pad edge is some neighbour's escape, and crediting it would
-    # collapse endpoints the router still needs, perturbing dense
-    # multi-drop nets.
-    half_x = (pad.size_x or 0) / 2
-    half_y = (pad.size_y or 0) / 2
-    reaches_all_layers = getattr(pad, 'drill', 0) > 0 or any(
-        abs(v.x - px) <= half_x and abs(v.y - py) <= half_y
-        for v in net_vias
-    )
+    # A via-in-pad carries this pad only onto the barrel's actual layers.
+    # Retain the conservative center-inside-pad policy, using its real
+    # copper outline so an empty roundrect corner is not an anchor.
+    from check_connected import _point_in_pad
+    reachable_layers = set(pad_layers)
+    for via in net_vias:
+        span = via_copper_layers(via, physical_layers)
+        if pad_layers & span and _point_in_pad(via.x, via.y, pad):
+            reachable_layers.update(span)
     for seg in group:
-        if seg.layer not in pad_layers and not reaches_all_layers:
+        if seg.layer not in reachable_layers:
             continue
         dx = seg.end_x - seg.start_x
         dy = seg.end_y - seg.start_y
@@ -246,22 +241,30 @@ def endpoint_reaches_pad(x, y, radius, layers, pad) -> set:
 def via_copper_layers(via, copper_layers=None) -> set:
     """The copper layers `via`'s barrel actually occupies.
 
-    check_connected's rule: a via listing both F.Cu and B.Cu (or listing
-    nothing) spans every copper layer; otherwise it spans what it declares.
-    When `copper_layers` is supplied, a blind/buried via also gets the layers
-    BETWEEN its endpoints -- a buried F.Cu-In2.Cu via touches In1.Cu, and
-    treating the span as the two endpoints alone manufactured phantom
-    unsupported-via findings (check_weird._via_span, same rule).
+    KiCad declares barrel endpoints, including for blind/buried vias. Rank
+    them physically so a routing-layer subset cannot change the span.
+    Missing or unknown endpoints expose only explicitly declared copper;
+    missing metadata must never manufacture an all-layer connection.
     """
-    declared = [L for L in (getattr(via, 'layers', None) or ()) if L.endswith('.Cu')]
-    if not declared or ('F.Cu' in declared and 'B.Cu' in declared):
-        return set(copper_layers or declared or ())
-    if copper_layers:
-        order = list(copper_layers)
-        idx = [order.index(L) for L in declared if L in order]
-        if len(idx) >= 2:
-            return set(order[min(idx):max(idx) + 1])
-    return set(declared)
+    def rank(layer):
+        if layer == 'F.Cu':
+            return (0, 0)
+        if layer == 'B.Cu':
+            return (2, 0)
+        if (layer.startswith('In') and layer.endswith('.Cu') and
+                layer[2:-3].isdigit()):
+            return (1, int(layer[2:-3]))
+        return None
+
+    declared = list(getattr(via, 'layers', None) or ())
+    available = declared if copper_layers is None else list(copper_layers)
+    ranks = [rank(layer) for layer in declared]
+    if len(declared) == 2 and all(value is not None for value in ranks):
+        lo, hi = sorted(ranks)
+        return {layer for layer in available
+                if rank(layer) is not None and lo <= rank(layer) <= hi}
+    return {layer for layer in available
+            if layer.endswith('.Cu') and layer in declared}
 
 
 def endpoint_reaches_via(x, y, radius, via, layers, copper_layers=None) -> bool:
@@ -1066,11 +1069,15 @@ def get_net_endpoints_anchor_split(pcb_data: PCBData, net_id: int,
         if via.net_id != net_id:
             continue
         gx, gy = coord.to_grid(via.x, via.y)
-        for layer in config.layers:
+        for layer in via_copper_layers(via, config.layers):
             layer_idx = layer_map.get(layer)
             if layer_idx is not None:
                 _add(via.x, via.y, layer_idx, gx, gy)
 
+    # Rescue overrides bypass get_net_endpoints' sorted wrapper. The Rust
+    # queue must not inherit hash-set or input-copper iteration order.
+    side_a.sort()
+    side_b.sort()
     if not side_a or not side_b:
         return side_a, side_b, "anchor split produced an empty side"
     return side_a, side_b, None
@@ -1149,9 +1156,30 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
     net_pads = drop_off_board_pads(pcb_data, pcb_data.pads_by_net.get(net_id, []))
     net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
 
+    # Single-ended endpoints represent physical copper components: a shared
+    # barrel, pad or mid-segment T-junction must not consume both route sides
+    # while a third island remains disconnected. Keep the differential
+    # free-end policy independent of this physical-component expansion.
+    physical_groups = None
+    group_vias = {}
+    pad_vias = {}
+    connected_pad_ids = set()
+    if not use_stub_free_ends and (net_segments or net_vias):
+        pad_info = [(0, 0, 0, p.global_x, p.global_y, p) for p in net_pads]
+        components, _, component_segments, component_vias = get_terminal_component_info(
+            pcb_data, net_id, pad_info)
+        physical_groups = list(component_segments.values())
+        group_vias = {id(group): component_vias.get(cid, [])
+                      for cid, group in component_segments.items()}
+        pad_vias = {id(p): component_vias.get(components[i], [])
+                    for i, p in enumerate(net_pads)}
+        connected_pad_ids = {id(p) for i, p in enumerate(net_pads)
+                             if components[i] in component_segments}
+
     # Case 1: Multiple segment groups
     if len(net_segments) >= 2:
-        groups = find_connected_groups(net_segments, vias=net_vias)
+        groups = (physical_groups if physical_groups is not None else
+                  find_connected_groups(net_segments, vias=net_vias))
         if len(groups) >= 2:
             groups.sort(key=len, reverse=True)
 
@@ -1290,40 +1318,13 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
                         if (gx1, gy1) != (gx2, gy2):
                             targets.append((gx2, gy2, layer_idx, seg.end_x, seg.end_y))
 
-                # Each group's VIAS are route terminals on every routing layer
-                # (PR #534): a via spans the stack, and Case 2 below has
-                # exposed vias this way since the original import -- Case 1
-                # never did, an oversight, not a decision. The gap bites when
-                # a group's segments all sit on layers this run can't route
-                # (an F.Cu escape stub + via from a previous fanout step,
-                # routed --layers In*): the group's only terminals are on the
-                # FORBIDDEN full-stack-appended layer, and the net survives
-                # only through the stub-swap rescue ladder (measured on the
-                # repro: 18 segments + 2 via-in-pads vs a direct 3-segment
-                # route through the existing vias once vias are terminals).
-                # Membership mirrors find_connected_groups exactly: grouping
-                # unions across layers only where a via coincides with a
-                # segment ENDPOINT, so endpoint proximity IS the group's via
-                # set (same 0.05 box as Case 2's pad test). Sorted by
-                # position: net_vias arrives in board order, which differs
-                # between the text parser and pcbnew (the 6515b1c GUI/CLI
-                # order-independence class).
-                def _group_via_terminals(g):
-                    pts = set()
-                    for _sg in g:
-                        pts.add((_sg.start_x, _sg.start_y))
-                        pts.add((_sg.end_x, _sg.end_y))
-                    vlist = [v for v in net_vias
-                             if any(abs(v.x - px) < 0.05 and abs(v.y - py) < 0.05
-                                    for px, py in pts)]
-                    vlist.sort(key=lambda v: (round(v.x, POSITION_DECIMALS),
-                                              round(v.y, POSITION_DECIMALS)))
-                    return vlist
-                for _vlist, _side in ((_group_via_terminals(source_segs), sources),
-                                      (_group_via_terminals(target_segs), targets)):
+                # PR #534 access, owned by the same physical graph as the
+                # segment groups and restricted to each barrel's real span.
+                for _vlist, _side in ((group_vias.get(id(source_segs), []), sources),
+                                      (group_vias.get(id(target_segs), []), targets)):
                     for _via in _vlist:
                         gx, gy = coord.to_grid(_via.x, _via.y)
-                        for _vlayer in config.layers:
+                        for _vlayer in via_copper_layers(_via, config.layers):
                             layer_idx = layer_map.get(_vlayer)
                             if layer_idx is not None:
                                 _side.append((gx, gy, layer_idx, _via.x, _via.y))
@@ -1333,7 +1334,8 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
 
     # Case 2: One segment group + unconnected pads
     if len(net_segments) >= 1 and len(net_pads) >= 1:
-        groups = find_connected_groups(net_segments, vias=net_vias)
+        groups = (physical_groups if physical_groups is not None else
+                  find_connected_groups(net_segments, vias=net_vias))
         if len(groups) == 1:
             # Check if any pad is NOT connected to the segment group.
             # #545 F8: the shared layer-gated, mid-segment-aware, via-in-pad-
@@ -1346,10 +1348,13 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
             # missed genuine MID-SEGMENT contact, manufacturing redundant
             # route legs.
             seg_group = groups[0]
-            unconnected_pads = [
-                pad for pad in net_pads
-                if not _pad_touches_copper_group(pad, seg_group, net_vias,
-                                                 config.layers)]
+            if physical_groups is not None:
+                unconnected_pads = [p for p in net_pads if id(p) not in connected_pad_ids]
+            else:
+                unconnected_pads = [
+                    pad for pad in net_pads
+                    if not _pad_touches_copper_group(pad, seg_group, net_vias,
+                                                     config.layers)]
 
             if unconnected_pads:
                 # Build source endpoints from the segment group, unconnected pad(s)
@@ -1392,17 +1397,22 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
                         if layer_idx is not None:
                             targets.append((gx, gy, layer_idx, pad.global_x, pad.global_y))
 
-                # Add existing vias as endpoints - they can be routed to on any layer
-                # Determine if via is near stub (add to sources) or near unconnected pads (add to targets)
-                # Note: All vias are through-hole, connecting ALL routing layers
+                # Vias belong to a selected source/target component, never
+                # to whichever side happens to be nearby in XY.
                 for via in net_vias:
                     gx, gy = coord.to_grid(via.x, via.y)
-                    # Check if via is near any unconnected pad
-                    near_unconnected = False
-                    for pad in unconnected_pads:
-                        if abs(via.x - pad.global_x) < 0.1 and abs(via.y - pad.global_y) < 0.1:
-                            near_unconnected = True
-                            break
+                    if physical_groups is not None:
+                        near_unconnected = any(
+                            any(v is via for v in pad_vias.get(id(pad), []))
+                            for pad in unconnected_pads)
+                        if not near_unconnected and not any(
+                                v is via for v in group_vias.get(id(seg_group), [])):
+                            continue
+                    else:
+                        near_unconnected = any(endpoint_reaches_pad(
+                            via.x, via.y, (via.size or 0) / 2,
+                            via_copper_layers(via, [*config.layers, *pad.layers]), pad)
+                            for pad in unconnected_pads)
                     # For diff pairs, if we already have a routable stub-tip source
                     # (sources non-empty from find_stub_free_ends above), don't also
                     # expose the layer-spanning via that anchors the stub to its BGA
@@ -1413,8 +1423,7 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
                     # the tip is on an unmapped layer) or it lands on the target pad.
                     if (use_stub_free_ends and sources and not near_unconnected):
                         continue
-                    # Add via as endpoint on ALL routing layers (vias are through-hole)
-                    for layer in config.layers:
+                    for layer in via_copper_layers(via, config.layers):
                         layer_idx = layer_map.get(layer)
                         if layer_idx is not None:
                             if near_unconnected:
@@ -1429,7 +1438,7 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
     if len(net_segments) == 0 and len(net_pads) >= 2:
         # #545 F7: a via whose barrel OVERLAPS a pad (via-in-pad escape from
         # a fanout step, or rip leftovers) is genuinely connected to it and
-        # spans the whole stack -- offer it as an all-layer terminal on that
+        # reaches only its physical span -- offer its routable layers on that
         # pad's side. Without this, an SMD pad whose only escape is its
         # via-in-pad was confined to its own layer: the router dropped a
         # SECOND via next to the invisible one, or failed outright on a
@@ -1437,13 +1446,16 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
         # box: with no segments on the net, only physical overlap connects.
         # Position-sorted for GUI/CLI order-independence.
         def _pad_via_terminals(pad, side):
-            svias = sorted((v for v in net_vias
-                            if math.hypot(v.x - pad.global_x, v.y - pad.global_y)
-                            <= (v.size or 0) / 2 + 1e-3),
+            # Contact can be on a layer this pass is not allowed to route.
+            # Establish the physical connection before selecting route layers.
+            contact_layers = [*config.layers, *pad.layers]
+            svias = sorted((v for v in net_vias if endpoint_reaches_pad(
+                            v.x, v.y, (v.size or 0) / 2,
+                            via_copper_layers(v, contact_layers), pad)),
                            key=lambda v: (v.x, v.y))
             for v in svias:
                 vgx, vgy = coord.to_grid(v.x, v.y)
-                for _layer in config.layers:
+                for _layer in via_copper_layers(v, config.layers):
                     layer_idx = layer_map.get(_layer)
                     if layer_idx is not None:
                         side.append((vgx, vgy, layer_idx, v.x, v.y))
@@ -1483,7 +1495,8 @@ def _get_net_endpoints_ordered(pcb_data: PCBData, net_id: int, config: GridRoute
     if len(net_segments) == 0 and len(net_pads) < 2:
         return [], [], f"Net has no segments and only {len(net_pads)} pad(s) - need at least 2 endpoints"
     if len(net_segments) >= 1:
-        groups = find_connected_groups(net_segments, vias=net_vias)
+        groups = (physical_groups if physical_groups is not None else
+                  find_connected_groups(net_segments, vias=net_vias))
         if len(groups) == 1:
             return [], [], "Net segments are already connected (single group) with no unconnected pads"
 
