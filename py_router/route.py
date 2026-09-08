@@ -670,6 +670,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         cancel_check: Optional callable returning True if routing should be cancelled
         progress_callback: Optional callable(current, total, net_name) for progress updates
         return_results: If True, return results data instead of writing to file
+        json_out: Optional atomic summary file, published after the improvement
+            gate. Normal runs carry scope='merged' and status='routed', 'reverted',
+            'error' or 'incomplete'; early no-work runs use 'already_connected' or
+            'no_valid_nets'. Tallies on rejected/incomplete runs describe attempted
+            work. Even 'routed' is not a DRC or final-connectivity qualification.
         stage_board_fn: Optional zero-arg callable returning a path to a staged
             copy of the CURRENT board (the GUI passes a live-board saver). The
             in-run plane finalize's kicad-cli oracle runs on this file instead of
@@ -5831,29 +5836,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Per-net story dump (KICAD_NET_STORY=1): the complete journey of every
     # net -- bus membership, ordering, failures with named blockers, rips,
     # rescues, Phase-3 tap order, costs -- assembled from state.
-    if json_out:
-        try:
-            from route_summary import merge_summaries, write_summary_file
-            _merged = merge_summaries(list(_SUMMARY_SINK), _RECONCILE_RAISED[0])
-            # ALL-OR-NOTHING (#830). This was `open(json_out,'w')` +
-            # `json.dump`, which truncates the destination before the first
-            # chunk is encoded and then STREAMS into it -- so a failure partway
-            # (ENOSPC, a flush that fails at close, an external kill, or a key
-            # stamped onto the summary after the JSON_SUMMARY gate above)
-            # published a HALF document. The except below then printed a
-            # warning and route.py exited 0, exactly as a run with failed nets
-            # does, while every reader of this file -- including an external
-            # `place_route_loop --accept-cmd` judge -- crashed on it. Failing
-            # CLOSED, with no file, is the case they all already handle.
-            write_summary_file(json_out, _merged)
-            print(f"  route summary written to {json_out}")
-        except Exception as _e:
-            # write_summary_file's message already says what state the
-            # destination is in -- removed, or a stale file it could not
-            # remove. Do not add a reassurance here that the code cannot keep.
-            print(f"  WARNING: could not write --json-out {json_out}: "
-                  f"{type(_e).__name__}: {_e}")
-
     from net_story import net_story_enabled, dump_net_story
     if net_story_enabled():
         try:
@@ -6050,7 +6032,39 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 results_data['improvement_gate'] = _gate_report
         except Exception as _ge:
             # A gate that crashes must not take the run's board with it.
+            _gate_report = {'verdict': 'error', 'detail': str(_ge)}
             print(f"  (improvement gate skipped: {_ge})")
+
+    # Publish only after the gate can revert the artifact. On a reverted or
+    # incomplete run the tallies describe attempted work, not accepted copper;
+    # the explicit status prevents a file reader mistaking those for success.
+    if json_out:
+        try:
+            from route_summary import merge_summaries, write_summary_file
+            _merged = merge_summaries(list(_SUMMARY_SINK), _RECONCILE_RAISED[0])
+            if _merged is None:
+                # Replace a previous run's success with the publisher's falsy
+                # no-summary document; failed publication also clears stale data.
+                write_summary_file(json_out, None)
+                raise ValueError('normal route finished without a summary')
+            _merged['scope'] = 'merged'
+            if _gate_report and _gate_report.get('verdict') == 'reject':
+                _merged['status'] = 'reverted'
+            elif _gate_report and _gate_report.get('verdict') == 'error':
+                _merged['status'] = 'error'
+                _merged['complete'] = False
+            elif _RECONCILE_RAISED[0] or _merged.get('complete') is False:
+                _merged['status'] = 'incomplete'
+                _merged['complete'] = False
+            else:
+                _merged['status'] = 'routed'
+            if _gate_report is not None:
+                _merged['improvement_gate'] = _gate_report
+            write_summary_file(json_out, _merged)
+            print(f"  route summary written to {json_out}")
+        except Exception as _e:
+            print(f"  WARNING: could not write --json-out {json_out}: "
+                  f"{type(_e).__name__}: {_e}")
 
     # ONE compact authoritative line per outermost run, CLI and GUI alike.
     # The big JSON_SUMMARY lines are 6-20KB each with scope semantics the log
@@ -7142,4 +7156,3 @@ For differential pair routing, use route_diff.py:
         if _es['count'] or _es['fab_tier_escalations']:
             print(f"  --strict-sizes: {escalation_report_line()}")
             sys.exit(3)
-

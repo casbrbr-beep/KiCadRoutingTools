@@ -17,6 +17,7 @@ Two things can go wrong and both are silent:
 The merge itself is `route_summary.merge_summaries`, shared with
 place_route_loop so the two cannot drift.
 """
+import ast
 import inspect
 import json
 import os
@@ -32,6 +33,86 @@ sys.path.insert(0, os.path.join(ROOT, 'py_tools'))  # placement split
 sys.path.insert(0, os.path.join(ROOT, 'py_router'))  # placement split
 sys.path.insert(0, os.path.join(ROOT, 'py_placer'))  # placement split
 from route_summary import merge_summaries, merge_route_summaries  # noqa: E402
+
+
+def _final_file_block():
+    # Execute the production publication block without running the router.
+    # Its placement after the real gate is checked separately below.
+    with open(os.path.join(ROOT, 'py_router', 'route.py'), encoding='utf-8') as fh:
+        tree = ast.parse(fh.read())
+    batch = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                 and n.name == 'batch_route')
+    blocks = [n for n in batch.body if isinstance(n, ast.If)
+              and isinstance(n.test, ast.Name) and n.test.id == 'json_out']
+    assert len(blocks) == 1, 'one normal final JSON publication is required'
+    gate = next(n for n in batch.body if isinstance(n, ast.If)
+                and isinstance(n.test, ast.Name) and n.test.id == '_gate_ok')
+    return blocks[0], gate
+
+
+def test_final_file_records_disposition_and_incompleteness():
+    block, _gate = _final_file_block()
+    code = compile(ast.Module(body=[block], type_ignores=[]), '<publication>', 'exec')
+    base = {'scope': 'reconciliation-subset', 'failed_single': [],
+            'total_iterations': 7, 'complete': True}
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, 'result.json')
+        for report, aborted, complete, expected in (
+                ({'verdict': 'reject'}, False, True, 'reverted'),
+                ({'verdict': 'accept'}, False, True, 'routed'),
+                (None, False, False, 'incomplete'),
+                (None, True, True, 'incomplete'),
+                ({'verdict': 'error', 'detail': 'gate unavailable'}, False, True, 'error')):
+            inputs = [dict(base, complete=complete)]
+            exec(code, {'json_out': path, '_SUMMARY_SINK': inputs,
+                        '_RECONCILE_RAISED': [aborted], '_gate_report': report})
+            with open(path, encoding='utf-8') as fh:
+                doc = json.load(fh)
+            assert doc.get('status') == expected, (expected, doc)
+            assert doc.get('scope') == 'merged', doc
+            assert doc['total_iterations'] == 7, 'retain attempted-work diagnostics'
+            if expected in ('error', 'incomplete'):
+                assert doc['complete'] is False, doc
+            assert inputs == [dict(base, complete=complete)], 'do not mutate source tallies'
+
+
+def test_final_file_publication_follows_improvement_gate():
+    block, gate = _final_file_block()
+    assert block.lineno > gate.end_lineno, (
+        '--json-out must be written AFTER the improvement gate can revert the board')
+
+
+def test_missing_summary_cannot_leave_previous_success():
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+
+    block, _gate = _final_file_block()
+    code = compile(ast.Module(body=[block], type_ignores=[]), '<publication>', 'exec')
+    old_success = {'status': 'routed', 'complete': True, 'failed_single': [],
+                   'old_run': True}
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, 'result.json')
+        for replace_fails in (False, True):
+            with open(path, 'w', encoding='utf-8') as fh:
+                json.dump(old_success, fh)
+            log = StringIO()
+            # Exercise both the publisher's normal empty-summary behavior and
+            # its existing stale-file cleanup when atomic publication fails.
+            with patch('route_summary.os.replace', wraps=os.replace,
+                       side_effect=OSError('replace denied') if replace_fails else None):
+                with redirect_stdout(log):
+                    exec(code, {'json_out': path, '_SUMMARY_SINK': [],
+                                '_RECONCILE_RAISED': [False], '_gate_report': None})
+            assert 'WARNING: could not write --json-out' in log.getvalue(), log.getvalue()
+            if replace_fails:
+                assert 'replace denied' in log.getvalue(), log.getvalue()
+                assert not os.path.exists(path), 'stale success survived failed publication'
+            else:
+                assert 'normal route finished without a summary' in log.getvalue(), log.getvalue()
+                with open(path, encoding='utf-8') as fh:
+                    assert json.load(fh) == {}, 'stale success survived missing summary'
+            assert not os.path.exists(f'{path}.{os.getpid()}.tmp'), 'publisher left a temp file'
 
 
 def test_json_out_is_popped_from_the_reconcile_snapshot():
@@ -147,10 +228,15 @@ def test_end_to_end_file_equals_merged_stdout():
         assert os.path.isfile(js), "--json-out wrote no file"
         from_file = json.load(open(js, encoding='utf-8'))
         from_stdout = merge_route_summaries(r.stdout)
-        assert from_file == from_stdout, (
-            "the file and the merged stdout disagree:\n"
-            f"  file keys: {sorted(from_file)}\n  stdout keys: {sorted(from_stdout or {})}")
-    print("  PASS: --json-out == merged(stdout) on a real run")
+        assert from_file['status'] == 'routed', from_file
+        expected = dict(from_stdout, scope='merged', status='routed')
+        gate_lines = re.findall(r'JSON_IMPROVEMENT_GATE: (\{.*\})', r.stdout)
+        if gate_lines:
+            expected['improvement_gate'] = json.loads(gate_lines[-1])
+        assert from_file == expected, (
+            "the file must contain merged tallies plus the FINAL disposition:\n"
+            f"  file keys: {sorted(from_file)}\n  expected keys: {sorted(expected)}")
+    print("  PASS: --json-out == merged(stdout) plus final disposition on a real run")
 
 
 def test_a_nothing_to_do_run_still_writes_the_file():
