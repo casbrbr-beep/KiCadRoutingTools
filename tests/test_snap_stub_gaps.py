@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'py_router'))  # #522
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'py_tools'))  # #522
 
-from kicad_parser import Segment
+from kicad_parser import Segment, Via
 from pcb_modification import snap_stub_gaps
 
 
@@ -38,8 +38,11 @@ class Cfg:
 
 def run():
     fails = []
+    checks = 0
 
     def check(name, cond):
+        nonlocal checks
+        checks += 1
         if not cond:
             fails.append(name)
 
@@ -123,6 +126,127 @@ def run():
     check("7 custom pad bbox not trusted when anchor exists",
           snap_stub_gaps(r7, pcb7, {5}, Cfg()) == 0)
 
+    def c49_board(return_layer='F.Cu', return_net=5, corner_only=False):
+        # ADCFE C49/1 and its already-routed via landing, in board mm. The
+        # rounded corner is NOT the bounding-box target (23.13, 70.725).
+        c49 = SimpleNamespace(global_x=22.63, global_y=70.0,
+                              size_x=1.0, size_y=1.45, shape='roundrect',
+                              roundrect_rratio=0.25, rect_rotation=0.0,
+                              layers=['F.Cu'], pad_type='smd', drill=0.0,
+                              component_ref='C49', pad_number='1')
+        landing = _seg(23.2, 70.6, 23.2, 71.0, w=0.2)
+        inner = (22.13, 70.725) if corner_only else (22.6, 70.0)
+        ret = _seg(23.2, 70.6, *inner, layer=return_layer,
+                   net=return_net, w=0.2)
+        pcb = _pcb([landing, ret], {5: [c49]})
+        pcb.vias = [Via(x=23.2, y=71.0, size=0.6, drill=0.3,
+                        layers=['F.Cu', 'B.Cu'], net_id=5)]
+        return pcb
+
+    # 8. A via-anchored degree-one endpoint is already connected to the pad
+    # through a longer same-layer path. The old pass adds the exact redundant
+    # spur that creates the native connection_width microvoid beside C49.
+    pcb8 = c49_board()
+    original8 = list(pcb8.segments)
+    r8 = []
+    check("8 C49 redundant roundrect-corner spur suppressed",
+          snap_stub_gaps(r8, pcb8, {5}, Cfg()) == 0)
+    check("8 existing input copper unchanged", pcb8.segments == original8 and not r8)
+
+    # Exact endpoint components must not conflate projected crossings on a
+    # different layer, or a path with another net's identical coordinates.
+    pcb9 = c49_board(return_layer='B.Cu')
+    r9 = []
+    check("9 opposite-layer return is not same-layer proof",
+          snap_stub_gaps(r9, pcb9, {5}, Cfg()) > 0)
+    pcb10 = c49_board(return_net=9)
+    r10 = []
+    # The foreign return blocks the snap; it must not be credited as a path.
+    # Test the source component independently with the foreign path remote
+    # from the connector but still sharing its other endpoint coordinates.
+    pcb10.segments[1] = _seg(23.2, 70.6, 22.6, 70.0, net=9, layer='B.Cu', w=0.2)
+    check("10 another net's return is not connectivity proof",
+          snap_stub_gaps(r10, pcb10, {5}, Cfg()) > 0)
+    pcb11 = c49_board(corner_only=True)
+    r11 = []
+    check("11 a roundrect bbox corner is not a pad-copper anchor",
+          snap_stub_gaps(r11, pcb11, {5}, Cfg()) > 0)
+
+    # 12. Do not skip a source just because a via anchors it. This via's
+    # radius is 0.2; the real pad edge is 0.25 away, so the snap is needed.
+    pad12 = SimpleNamespace(global_x=-0.5, global_y=0.0,
+                            size_x=0.5, size_y=0.5, shape='rect',
+                            rect_rotation=0.0, layers=['F.Cu'],
+                            pad_type='smd', drill=0.0)
+    pcb12 = _pcb([_seg(1, 0, 0, 0, w=0.2)], {5: [pad12]})
+    pcb12.vias = [Via(x=0, y=0, size=0.4, drill=0.2,
+                     layers=['F.Cu', 'B.Cu'], net_id=5)]
+    r12 = []
+    check("12 anchored via still snaps to disconnected pad",
+          snap_stub_gaps(r12, pcb12, {5}, Cfg()) == 1)
+    check("12 load-bearing pad snap lands on copper",
+          bool(r12) and (r12[0]['new_segments'][0].end_x,
+                         r12[0]['new_segments'][0].end_y) == (-0.25, 0.0))
+
+    # 13. The same anchored-via positive case, targeting a disconnected trace.
+    pcb13 = _pcb([_seg(1, 0, 0, 0, w=0.2),
+                  _seg(-0.3, -1, -0.3, 1, w=0.1)])
+    pcb13.vias = [Via(x=0, y=0, size=0.4, drill=0.2,
+                     layers=['F.Cu', 'B.Cu'], net_id=5)]
+    r13 = []
+    check("13 anchored via still snaps to disconnected trace",
+          snap_stub_gaps(r13, pcb13, {5}, Cfg()) == 1)
+
+    # 14. A long exact U-path must not get a closing chord merely because its
+    # two free endpoints are close. Conversely, a tiny literal break in that
+    # return path cannot be rounded away as connectivity proof.
+    chain14 = [_seg(0, 0, 0, 2), _seg(0, 2, 1, 2),
+               _seg(1, 2, 1, 0), _seg(1, 0, 0.12, 0)]
+    pcb14 = _pcb(chain14)
+    check("14 exact trace path suppresses redundant loop",
+          snap_stub_gaps([], pcb14, {5}, Cfg()) == 0)
+    chain15 = [_seg(0, 0, 0, 2), _seg(0, 2.00001, 1, 2),
+               _seg(1, 2, 1, 0), _seg(1, 0, 0.12, 0)]
+    pcb15 = _pcb(chain15)
+    check("15 near-coincident vertices do not prove an exact return path",
+          snap_stub_gaps([], pcb15, {5}, Cfg()) > 0)
+
+    # 16. A same-layer trace reaches the target via center already; the via
+    # surface is nearer than its center but is not a new component to connect.
+    pcb16 = _pcb([_seg(0, 0, 0, 2), _seg(0, 2, 1, 2),
+                  _seg(1, 2, 1, 0), _seg(1, 0, 0.35, 0)])
+    pcb16.vias = [Via(x=0.35, y=0, size=0.6, drill=0.3,
+                     layers=['F.Cu', 'B.Cu'], net_id=5)]
+    check("16 already-connected target via receives no chord",
+          snap_stub_gaps([], pcb16, {5}, Cfg()) == 0)
+
+    # Migration guards: a legitimate disconnected-target snap must still use
+    # upstream's foreign-class and layer-rule clearances, not a flat scalar.
+    def ruled_board(foreign_x):
+        return _pcb([_seg(0, 0, 10, 0), _seg(5, 2, 5, 0.12),
+                     _seg(foreign_x, -1, foreign_x, 1, net=9)])
+
+    check("17 ordinary foreign clearance still permits the gap repair",
+          snap_stub_gaps([], ruled_board(5.3), {5}, Cfg()) == 1)
+    class_cfg = SimpleNamespace(clearance=0.1, net_clearances={9: 0.25})
+    check("17 foreign wider class still blocks the gap repair",
+          snap_stub_gaps([], ruled_board(5.3), {5}, class_cfg) == 0)
+    seen_rules = []
+
+    def layer_rule(layer, fallback):
+        seen_rules.append((layer, fallback))
+        return 0.1
+
+    rule_cfg = SimpleNamespace(clearance=0.25,
+                               obstacle_clearance=lambda net_id: 0.15,
+                               layer_clearance=layer_rule)
+    check("18 layer rule replaces the selected net's clearance",
+          snap_stub_gaps([], ruled_board(5.22), {5}, rule_cfg) == 1 and
+          seen_rules == [('F.Cu', 0.15)])
+    rule_cfg.layer_clearance = lambda layer, fallback: 0.2
+    check("18 tightened layer rule still blocks the same repair",
+          snap_stub_gaps([], ruled_board(5.22), {5}, rule_cfg) == 0)
+
     print("=" * 60)
     if fails:
         for f in fails:
@@ -131,8 +255,8 @@ def run():
         return 1
     print("  PASS  snaps a clear small gap (trace + pad), refuses a too-big gap,")
     print("        a connector blocked by another net / a pour / a board cutout,")
-    print("        and doesn't trust a custom pad's bbox (8 cases)")
-    print("\n8/8 checks passed")
+    print("        and suppresses only proven same-layer connected-target loops")
+    print(f"\n{checks}/{checks} checks passed")
     return 0
 
 
